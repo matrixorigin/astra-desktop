@@ -1,5 +1,7 @@
 # Astra Desktop
 
+English · [简体中文](README_zh-CN.md)
+
 Astra Desktop is a macOS app for running Astra agents in your project folders. Organize conversations by project, follow tool calls as they happen, review file changes after a task, and resume or branch conversations from checkpoints. The app runs tasks through your local Astra CLI.
 
 [Download for macOS](https://github.com/matrixorigin/astra-desktop/releases/latest) · [Core capabilities](#core-capabilities) · [Local development](#local-development) · [Contributing](CONTRIBUTING.md)
