@@ -597,6 +597,7 @@ export interface WorkStartInput {
   workspaceId?: string
   goal: string
   doneWhen: string[]
+  permissionMode: PermissionMode
 }
 
 export interface WorkContinueInput {
