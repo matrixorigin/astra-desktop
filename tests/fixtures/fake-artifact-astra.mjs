@@ -49,9 +49,9 @@ input.on('line', (line) => {
       complete(turnId, files.map((file) => `[${path.basename(file)}](${pathToFileURL(file).href})`).join('\n\n'))
       return
     }
-    const publish = prompt.trimStart().match(/^\[publish-artifact\]\s+([^\n]+)/)
+    const publish = prompt.trimStart().match(/^\[(publish-artifact|publish-artifact-link)\]\s+([^\n]+)/)
     if (publish) {
-      const sourcePath = publish[1].trim()
+      const sourcePath = publish[2].trim()
       const runtimePath = process.env.ASTRA_DESKTOP_AUTOMATION_RUNTIME
       const wrapper = process.env.ASTRA_QA_AUTOMATION_WRAPPER || (runtimePath
         ? path.join(path.dirname(runtimePath), '..', 'bin', 'astra-desktop-automate')
@@ -78,7 +78,11 @@ input.on('line', (line) => {
           }
         }
 
-        complete(turnId, /\.(png|jpe?g|webp|gif)$/i.test(sourcePath) ? '图片已发布。' : '文件已发布。')
+        if (publish[1] === 'publish-artifact-link') {
+          complete(turnId, `[${path.basename(sourcePath)}](${pathToFileURL(path.resolve(sourcePath)).href})`)
+        } else {
+          complete(turnId, /\.(png|jpe?g|webp|gif)$/i.test(sourcePath) ? '图片已发布。' : '文件已发布。')
+        }
       } catch (error) {
         log({ ok: false, sourcePath, ...context, error: String(error.stderr || error.stdout || error.message) })
         complete(turnId, '图片发布失败。')

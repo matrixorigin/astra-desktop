@@ -76,6 +76,7 @@ import { appendThinkingDetail, completeMessageStep, completeRunningSteps, comple
 import { applySubagentInspection, applySubagentStatusToParentStep, isSubagentControlAction, linkSubagentStep, messagesForRun, parseAstraSessionInspection, subagentHandoffs, subagentModelInstructions } from './subagents'
 import { controlSubagent } from './subagent-control'
 import { attachmentRoot, isAttachmentPath, publishFileAttachment, registerAttachmentProtocol, saveFileAttachments } from './attachments'
+import { generatedArtifactKey, generatedArtifactPaths } from './generated-artifacts'
 import { attachmentProtocolUrl, withFilePrompt } from './file-policy'
 import { findConversationArtifacts } from './conversation-artifact-search'
 import type { ComposerDraft, ConversationArtifactResult } from '@shared/types'
@@ -241,6 +242,7 @@ const pendingConversationTitles = new Map<string, { messageId: string; text: str
 const conversationTitleGenerations = new Map<string, Promise<void>>()
 const conversationTitleProcesses = new Map<string, AstraProcess>()
 const checkpointedSteps = new WeakMap<ChatMessage, Set<string>>()
+const publishedArtifactSources = new WeakMap<Conversation, Set<string>>()
 const stepCheckpointQueues = new Map<string, Promise<void>>()
 const interjectionInterrupts = new WeakSet<ActiveTurn>()
 const guidanceOwners = new WeakMap<ChatMessage, ActiveTurn>()
@@ -1733,6 +1735,7 @@ async function handleNotification(conversationId: string, current: AstraProcess,
     desktopIpc.publishAstraEvent(conversationId, method, params)
     void broadcast()
     try {
+      if (outcome === 'completed' && message) await publishGeneratedArtifacts(conversation, message)
       const followUp = outcome === 'interrupted' && interjectionInterrupts.has(active)
         ? conversation.messages.find(isQueuedInterjection) : undefined
       if (followUp?.replaceActiveTask) {
@@ -1763,6 +1766,7 @@ async function handleNotification(conversationId: string, current: AstraProcess,
       await conversationPersistence.save(conversation)
       await store.save()
     } finally {
+      publishedArtifactSources.delete(conversation)
       await disposeWorkspaceTree(active.changeBaseline).catch(() => undefined)
       stopSubagentPolling(conversationId)
       await stopProcessInstance(current)
@@ -5443,14 +5447,62 @@ async function createWorkspace(name: string): Promise<Workspace> {
   return workspace
 }
 
+function artifactSourceKeys(conversation: Conversation): Set<string> {
+  let keys = publishedArtifactSources.get(conversation)
+  if (!keys) {
+    keys = new Set<string>()
+    publishedArtifactSources.set(conversation, keys)
+  }
+  return keys
+}
+
+async function publishWorkspaceArtifact(conversation: Conversation, sourcePath: string, sourceKey?: string) {
+  const workspace = workspaceForConversation(conversation)
+  if (workspace.available === false) throw new Error('发布目标会话的项目目录不存在。')
+  const key = sourceKey ?? await generatedArtifactKey(workspace.path, sourcePath)
+  const attachment = await publishFileAttachment(workspace.path, sourcePath)
+  artifactSourceKeys(conversation).add(key)
+  return { attachment, key }
+}
+
+async function publishGeneratedArtifacts(conversation: Conversation, message: ChatMessage): Promise<void> {
+  const sourcePaths = generatedArtifactPaths(message.text)
+  if (!sourcePaths.length) return
+  const published = artifactSourceKeys(conversation)
+  const failures: string[] = []
+  for (const sourcePath of sourcePaths) {
+    try {
+      const workspace = workspaceForConversation(conversation)
+      const key = await generatedArtifactKey(workspace.path, sourcePath)
+      if (published.has(key)) continue
+      if ((message.attachments?.length ?? 0) >= MAX_FILE_ATTACHMENTS) {
+        throw new Error(`每条消息最多发布 ${MAX_FILE_ATTACHMENTS} 个附件。`)
+      }
+      const { attachment } = await publishWorkspaceArtifact(conversation, sourcePath, key)
+      message.attachments ||= []
+      message.attachments.push(attachment)
+    } catch (error) {
+      failures.push(`- ${sourcePath}：${errorText(error)}`)
+    }
+  }
+  if (failures.length) {
+    conversation.messages.push({
+      id: crypto.randomUUID(),
+      role: 'system',
+      text: `部分本地文件未能自动发布为右侧预览附件，原链接仍保留：\n${failures.join('\n')}`,
+      createdAt: new Date().toISOString(),
+      status: 'completed',
+      tools: [],
+    })
+  }
+}
+
 async function publishConversationArtifact(conversationId: string, sourcePath: string): Promise<unknown> {
   await conversationPersistence.hydrate()
   const data = store.getCurrent()
   const conversation = [...data.conversations, ...data.subagents].find((item) => item.id === conversationId)
   if (!conversation) throw new Error('发布目标会话不存在或已关闭。')
-  const workspace = workspaceForConversation(conversation)
-  if (workspace.available === false) throw new Error('发布目标会话的项目目录不存在。')
-  const attachment = await publishFileAttachment(workspace.path, sourcePath)
+  const { attachment, key } = await publishWorkspaceArtifact(conversation, sourcePath)
   const now = new Date().toISOString()
   const message: ChatMessage = {
     id: crypto.randomUUID(),
@@ -5467,6 +5519,7 @@ async function publishConversationArtifact(conversationId: string, sourcePath: s
     await conversationPersistence.save(conversation)
   } catch (error) {
     conversation.messages = conversation.messages.filter((item) => item.id !== message.id)
+    artifactSourceKeys(conversation).delete(key)
     await unlink(attachment.path).catch(() => undefined)
     throw error
   }
