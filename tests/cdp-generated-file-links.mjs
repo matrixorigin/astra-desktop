@@ -168,18 +168,39 @@ try {
   }
 
   await sendPrompt(`[file-link-preview] ${JSON.stringify(files.map((file) => path.join(workspace, file.name)))}`)
+  let automaticMessageId
   for (const file of files) {
-    const link = `[...document.querySelectorAll('.assistant-message a')].find((candidate) => candidate.textContent.trim() === ${JSON.stringify(file.name)})`
+    const source = await waitFor(async () => (await messages()).find((message) => message.role === 'assistant'
+      && message.text.includes(file.name)
+      && message.attachments?.some((attachment) => attachment.name === file.name)), `${file.name} automatically publishes without a model tool call`)
+    automaticMessageId ||= source.id
+    assert.equal(source.id, automaticMessageId, 'automatic attachments stay on the final assistant message')
+    const attachment = source.attachments.find((item) => item.name === file.name)
+    assert.equal((await readFile(attachment.path, 'utf8')), file.content)
+    const messageRoot = `document.getElementById(${JSON.stringify(`message-${source.id}`)})`
+    const link = `[...${messageRoot}.querySelectorAll('a')].find((candidate) => candidate.textContent.trim() === ${JSON.stringify(file.name)})`
     await waitFor(`(() => {
       const candidate = ${link};
       return candidate && candidate.getAttribute('href')?.startsWith('file://');
     })()`, `${file.name} keeps its local file link`)
     await verifyPreview(file, link, `link-${path.extname(file.name).slice(1)}`)
+    const button = `[...${messageRoot}.querySelectorAll('.message-file-preview')].find((candidate) => candidate.querySelector('strong')?.textContent === ${JSON.stringify(file.name)})`
+    await waitFor(`Boolean(${button})`, `${file.name} automatic attachment preview button`)
+    await verifyPreview(file, button, `automatic-attachment-${path.extname(file.name).slice(1)}`)
   }
+  assert.equal(await readFile(artifactLog, 'utf8'), '', 'the model never invoked publish_artifact')
+
+  await sendPrompt(`[file-link-preview] ${JSON.stringify([path.join(workspace, files[0].name)])}`)
+  const repeated = await waitFor(async () => (await messages()).find((message) => message.id !== automaticMessageId
+    && message.role === 'assistant' && message.text.includes(files[0].name)
+    && message.attachments?.some((attachment) => attachment.name === files[0].name)), 'a later response can attach the same unchanged file again')
+  assert.equal(repeated.attachments.length, 1)
+  assert.equal(await readFile(artifactLog, 'utf8'), '', 'the repeated response also avoided publish_artifact')
 
   for (const file of files) {
-    await sendPrompt(`[publish-artifact] ${file.name}`)
-    const source = await waitFor(async () => (await messages()).find((message) => message.attachments?.some((attachment) => attachment.name === file.name)), `${file.name} published attachment`)
+    await sendPrompt(`[publish-artifact-link] ${file.name}`)
+    const source = await waitFor(async () => (await messages()).find((message) => message.attachments?.some((attachment) => attachment.name === file.name)
+      && message.text === `已发布文件附件：${file.name}`), `${file.name} manually published response`)
     const attachment = source.attachments.find((item) => item.name === file.name)
     assert.equal((await readFile(attachment.path, 'utf8')), file.content)
     const button = `document.getElementById(${JSON.stringify(`message-${source.id}`)}).querySelector('.message-file-preview')`
@@ -194,6 +215,16 @@ try {
   await evaluate(`${missingLink}.click()`)
   await waitFor(`document.querySelector('.document-panel [role="alert"]')?.textContent.length > 0`, 'missing file shows an actionable error')
   await evaluate(`document.querySelector('button[aria-label="关闭文档预览"]').click()`)
+  const warnings = await waitFor(async () => {
+    const matches = (await messages()).filter((message) => message.role === 'system' && message.text.includes('未能自动发布'))
+    return matches.length === 1 && matches[0].text.includes('missing.md') ? matches : undefined
+  }, 'missing file reports one explicit automatic-publishing fallback')
+  assert(warnings[0].text.includes('原链接仍保留'))
+  for (const [index, file] of files.entries()) {
+    const count = (await messages()).flatMap((message) => message.attachments || [])
+      .filter((attachment) => attachment.name === file.name).length
+    assert.equal(count, index === 0 ? 3 : 2, `${file.name} is not duplicated after manual publishing plus a file-link response`)
+  }
   assert.deepEqual(rendererErrors, [])
 
   const published = (await readFile(artifactLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
@@ -203,10 +234,11 @@ try {
     ok: true,
     conversationId: conversation.id,
     checks: [
-      'HTML, Markdown and CSV file links open in the existing in-app preview',
-      'HTML, Markdown and CSV publish as current-conversation attachments with byte-identical content',
-      'published attachments open in the same in-app preview',
-      'missing local files show an error instead of silently ignoring the click',
+      'HTML, Markdown and CSV automatically publish with byte-identical content while the model tool log stays empty',
+      'automatic attachments stay on one final assistant message and open in the right-side preview',
+      'a later assistant response can attach the same unchanged file again',
+      'manual publishing followed by the same file link does not create duplicate attachments',
+      'a missing local file keeps its link and produces one explicit automatic-publishing fallback',
       'renderer exceptions: 0',
     ],
   }, null, 2))
