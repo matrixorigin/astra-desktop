@@ -48,6 +48,21 @@ export async function respondToApproval(
   return 'accepted'
 }
 
+export function respondToApprovalSingleFlight(
+  pending: Map<string, Promise<void>>,
+  approvalId: string,
+  operation: () => Promise<void>,
+): Promise<void> {
+  const existing = pending.get(approvalId)
+  if (existing) return existing
+  const response = Promise.resolve().then(operation)
+  pending.set(approvalId, response)
+  void response.finally(() => {
+    if (pending.get(approvalId) === response) pending.delete(approvalId)
+  }).catch(() => undefined)
+  return response
+}
+
 export async function autoRespondToApproval(
   process: Pick<AstraProcess, 'request'>,
   approvalId: string,

@@ -60,6 +60,7 @@ let turnSequence = 0
 const liveGuidance = process.env.ASTRA_QA_LIVE_GUIDANCE === '1'
 let activeTurn
 const pendingApprovals = new Map()
+const approvalKey = (turnId) => `${process.env.ASTRA_QA_APPROVAL_LOG ? `approval-${process.pid}` : 'approval'}-${turnId}`
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
 const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`)
 const promptText = (params) => (params.input || []).map((item) => item.text || '').join('\n')
@@ -109,7 +110,7 @@ input.on('line', (line) => {
       }, 20)
       return
     }
-    activeTurn = { turnId, threadId: frame.params.threadId, delayedStop: /验证实时补充|验证明确停止/.test(prompt), completeOnStop: liveGuidance && /验证实时补充/.test(prompt), approvalClosedOnResponse: prompt === '[qa:approval-response-closed]' }
+    activeTurn = { turnId, threadId: frame.params.threadId, delayedStop: /验证实时补充|验证明确停止/.test(prompt), completeOnStop: liveGuidance && /验证实时补充/.test(prompt), approvalClosedOnResponse: prompt === '[qa:approval-response-closed]', approvalRejectedOnResponse: prompt === '[qa:approval-response-rejected]' }
     send({ jsonrpc: '2.0', id: frame.id, result: { turn: { id: turnId } } })
     if (process.env.ASTRA_QA_UI_FLOW && prompt === '使用桌面验收用例检查收件箱') {
       execFile('astra-desktop-automate', ['verify_local_ui', '{"id":"desktop-inbox"}'], { timeout: 155_000 }, (error, stdout, stderr) => {
@@ -162,7 +163,7 @@ input.on('line', (line) => {
         }
 
         const approval = {
-          id: `approval-${turnId}`,
+          id: approvalKey(turnId),
           threadId: frame.params.threadId,
           turnId,
           tool: 'shell',
@@ -204,7 +205,7 @@ input.on('line', (line) => {
     send({ id: frame.id, result })
     const rest = { intentId, turnId, content: text, delivery: 'guide_current_run' }
     if (text === '[qa:wrong-approval-owner]' || text === '[qa:close-approval]') {
-      const approvalId = `approval-${turnId}`
+      const approvalId = approvalKey(turnId)
       if (text === '[qa:close-approval]') pendingApprovals.delete(approvalId)
       send({ method: 'approval/closed', params: {
         threadId: text === '[qa:wrong-approval-owner]' ? 'another-thread' : threadId, turnId, approvalId,
@@ -239,21 +240,27 @@ input.on('line', (line) => {
     const delay = activeTurn.delayedStop ? 450 : 0
     const status = activeTurn.completeOnStop ? 'completed' : 'interrupted'
     activeTurn = undefined
-    pendingApprovals.delete(`approval-${turnId}`)
+    pendingApprovals.delete(approvalKey(turnId))
     send({ jsonrpc: '2.0', id: frame.id, result: {} })
     setTimeout(() => send({ jsonrpc: '2.0', method: 'turn/completed', params: { status, turn: { id: turnId } } }), delay)
     return
   }
   if (frame.method === 'approval/respond') {
     const approvalId = frame.params.approvalId
+    if (process.env.ASTRA_QA_APPROVAL_LOG) appendFileSync(process.env.ASTRA_QA_APPROVAL_LOG, `${JSON.stringify(frame.params)}\n`)
     const turnId = pendingApprovals.get(approvalId)
-    pendingApprovals.delete(approvalId)
-    if (activeTurn?.approvalClosedOnResponse) {
+    if (turnId && activeTurn?.approvalRejectedOnResponse) {
+      send({ id: frame.id, error: { message: 'Synthetic server rejection: approval denied by policy.' } })
+      return
+    }
+    if (!turnId || activeTurn?.approvalClosedOnResponse) {
+      pendingApprovals.delete(approvalId)
       send({ id: frame.id, error: { message: 'approval is no longer pending', data: { code: 'approval_closed' } } })
       return
     }
+    pendingApprovals.delete(approvalId)
     send({ jsonrpc: '2.0', id: frame.id, result: {} })
-    if (turnId) setTimeout(() => complete(turnId, '审批已通过，任务完成。'), 40)
+    setTimeout(() => complete(turnId, frame.params.decision === 'deny' ? '审批已拒绝，任务结束。' : '审批已通过，任务完成。'), 40)
     return
   }
   send({ jsonrpc: '2.0', id: frame.id, result: {} })

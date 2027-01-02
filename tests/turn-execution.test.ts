@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { applyDelegatedWorkspacePermission, autoRespondToApproval, bindConversationThread, markQuietTurns, resolveTurnExecutionContext, respondToApproval, scheduledTaskExecution, TurnNotifications } from '../src/main/turn-execution'
+import { applyDelegatedWorkspacePermission, autoRespondToApproval, bindConversationThread, markQuietTurns, resolveTurnExecutionContext, respondToApproval, respondToApprovalSingleFlight, scheduledTaskExecution, TurnNotifications } from '../src/main/turn-execution'
 import type { DesktopSnapshot, ScheduledTask } from '../src/shared/types'
 
 const settings: DesktopSnapshot['settings'] = {
@@ -105,6 +105,25 @@ describe('approval response ordering', () => {
     const afterAccepted = vi.fn()
     await expect(respondToApproval(process, 'approval-1', 'allow_once', afterAccepted)).resolves.toBe('closed')
     expect(afterAccepted).not.toHaveBeenCalled()
+  })
+})
+
+describe('approval response single flight', () => {
+  it('shares one in-flight RPC per approval ID and retries only after settlement', async () => {
+    const pending = new Map<string, Promise<void>>()
+    let settle!: () => void
+    const operation = vi.fn(() => new Promise<void>((resolve) => { settle = resolve }))
+    const first = respondToApprovalSingleFlight(pending, 'approval-1', operation)
+    const duplicate = respondToApprovalSingleFlight(pending, 'approval-1', operation)
+
+    expect(duplicate).toBe(first)
+    await vi.waitFor(() => expect(operation).toHaveBeenCalledTimes(1))
+    settle()
+    await Promise.all([first, duplicate])
+    expect(pending.size).toBe(0)
+
+    await respondToApprovalSingleFlight(pending, 'approval-1', async () => undefined)
+    expect(operation).toHaveBeenCalledTimes(1)
   })
 })
 
