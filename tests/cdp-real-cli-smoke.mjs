@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 const port = process.env.CDP_PORT || '9361'
 const repo = process.env.QA_REPO
 const evidence = process.env.QA_EVIDENCE
 if (!repo || !evidence) throw new Error('QA_REPO and QA_EVIDENCE are required.')
+const packageVersion = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version
 await mkdir(evidence, { recursive: true })
 
 const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then((response) => response.json())
@@ -67,7 +68,7 @@ try {
   })()`)
   await waitFor('window.astraDesktop.getSnapshot().then((value) => value.auth.signedIn)', 30_000)
   const initial = await evaluate('window.astraDesktop.getSnapshot()')
-  assert.equal(initial.build.appVersion, '0.1.8')
+  assert.equal(initial.build.appVersion, packageVersion)
   assert(initial.models.some((model) => model.name === 'deepseek-v4.1-flash' && model.active !== false))
   const workspace = await evaluate(`window.astraDesktop.addWorkspace(${JSON.stringify(repo)})`)
   await evaluate(`window.astraDesktop.activateWorkspace(${JSON.stringify(workspace.id)})`)
@@ -75,7 +76,7 @@ try {
   const conversation = await evaluate('window.astraDesktop.newConversation()')
   await evaluate(`(() => {
     const input = document.querySelector('.composer-input')
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, '只回复“Astra Desktop 0.1.8 首轮连接成功”，不要调用任何工具。')
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, '只回复“Astra Desktop ${packageVersion} 首轮连接成功”，不要调用任何工具。')
     input.dispatchEvent(new Event('input', { bubbles: true }))
     document.querySelector('.composer-send').click()
   })()`)
