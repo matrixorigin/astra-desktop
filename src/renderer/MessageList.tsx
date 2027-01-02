@@ -1,10 +1,11 @@
-import { memo, useMemo, type KeyboardEvent } from 'react'
+import { memo, useMemo, type KeyboardEvent, type ReactNode } from 'react'
 import { Button, Tooltip } from 'antd'
 import { ArrowDownOutlined, ArrowRightOutlined, ArrowUpOutlined, CloseOutlined, CopyOutlined, EditOutlined, FileTextOutlined, RollbackOutlined } from '@ant-design/icons'
 import { ui } from '@shared/ui-language'
 import type { ChatMessage, Conversation } from '@shared/types'
+import { hasUsableTimeline, timelineText } from '@shared/turn-timeline'
 import type { LinkAction, LinkActionContext } from './links'
-import { MessageReferences, MessageView } from './ChatContent'
+import { MessageReferences, MessageView, type MessageTimelinePart } from './ChatContent'
 import { buildTaskRecaps } from './task-recap'
 import { TaskRecapCard } from './TaskRecapCard'
 import { SideTaskContextCard } from './SideTaskContextCard'
@@ -114,6 +115,34 @@ export const MessageList = memo(function MessageList({
   const messages = conversation.messages
   const recaps = useMemo(() => buildTaskRecaps(messages), [messages])
   const visibleMessages = useMemo(() => messages.slice(start, end), [messages, start, end])
+  const renderMessage = (item: ChatMessage, recapCard: ReactNode, key: string, timelinePart?: MessageTimelinePart, anchor = true) => (
+    <MessageView
+      key={key}
+      message={item}
+      recapCard={recapCard}
+      timelinePart={timelinePart}
+      anchor={anchor}
+      onOpenLink={onOpenLink}
+      onOpenDocument={onOpenDocument}
+      baseDirectory={baseDirectory}
+      onLinkAction={onLinkAction}
+      subagents={subagents}
+      conversationId={conversation.id}
+      onEditMessage={onEditMessage}
+      onRegenerateMessage={onRegenerateMessage}
+      onBookmarkMessage={onBookmarkMessage}
+      bookmarked={bookmarkedIds?.has(item.id)}
+      onDiffCommentDraft={onDiffCommentDraft}
+      onQuoteReply={onQuoteReply}
+      onRevealQuote={onRevealQuote}
+      onRevealDiff={onRevealDiff}
+      onBranchMessage={onBranchMessage}
+      canRetry={canRetry}
+    />
+  )
+  const renderedInterjections = new Set(visibleMessages.flatMap((item) => item.role === 'assistant' && hasUsableTimeline(item)
+    ? item.timeline!.fragments.flatMap((fragment) => fragment.kind === 'interjection' ? [fragment.messageId] : [])
+    : []))
   return (
     <>
       <SideTaskContextCard conversation={conversation} />
@@ -144,33 +173,35 @@ export const MessageList = memo(function MessageList({
             />
           )
         }
+        if (item.role === 'user' && renderedInterjections.has(item.id)) return null
         const recap = recaps.get(item.id)
         const recapCard = recap && onRevealDiff && onRevealCheck && onPreviewTaskArtifact ? (
           <TaskRecapCard recap={recap} onDiff={item.id === recap.sourceId ? undefined : onRevealDiff} onCheck={onRevealCheck} onArtifact={onPreviewTaskArtifact} />
         ) : undefined
-        return (
-          <MessageView
-            key={item.id}
-            message={item}
-            recapCard={recapCard}
-            onOpenLink={onOpenLink}
-            onOpenDocument={onOpenDocument}
-            baseDirectory={baseDirectory}
-            onLinkAction={onLinkAction}
-            subagents={subagents}
-            conversationId={conversation.id}
-            onEditMessage={onEditMessage}
-            onRegenerateMessage={onRegenerateMessage}
-            onBookmarkMessage={onBookmarkMessage}
-            bookmarked={bookmarkedIds?.has(item.id)}
-            onDiffCommentDraft={onDiffCommentDraft}
-            onQuoteReply={onQuoteReply}
-            onRevealQuote={onRevealQuote}
-            onRevealDiff={onRevealDiff}
-            onBranchMessage={onBranchMessage}
-            canRetry={canRetry}
-          />
-        )
+        if (item.role === 'assistant' && hasUsableTimeline(item)) {
+          const timeline = item.timeline!
+          return (
+            <div className="turn-timeline" key={item.id} id={`message-${item.id}`} data-message-id={item.id}>
+              {timeline.fragments.map((fragment) => {
+                if (fragment.kind === 'interjection') {
+                  const interjection = messages.find((message) => message.id === fragment.messageId && message.role === 'user')
+                  return interjection ? renderMessage(interjection, undefined, fragment.id) : null
+                }
+                if (fragment.kind === 'steps') {
+                  const stepIds = new Set(fragment.stepIds)
+                  const steps = (item.steps ?? []).filter((step) => stepIds.has(step.id))
+                  if (!steps.length) return null
+                  return renderMessage(item, undefined, fragment.id, { id: fragment.id, kind: 'steps', steps, outcome: false }, false)
+                }
+                const text = timelineText(item, fragment)
+                if (text === undefined) return null
+                const outcome = timeline.finalFragmentId === fragment.id
+                return renderMessage(item, outcome ? recapCard : undefined, fragment.id, { id: fragment.id, kind: 'text', text, outcome }, false)
+              })}
+            </div>
+          )
+        }
+        return renderMessage(item, recapCard, item.id)
       })}
       {end < messages.length && (
         <div className="message-list-load-later">

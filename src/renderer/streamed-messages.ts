@@ -1,4 +1,5 @@
 import type { AstraEvent, DesktopSnapshot } from '@shared/types'
+import { mergeTimelineFragment } from '@shared/turn-timeline'
 
 export function acceptSnapshot(current: DesktopSnapshot | null, incoming: DesktopSnapshot): DesktopSnapshot {
   return current && (current.revision ?? 0) > (incoming.revision ?? 0) ? current : incoming
@@ -14,6 +15,7 @@ export function applyMessageDelta(current: DesktopSnapshot | null, event: AstraE
   if (!conversation || !message) return current
   let text = message.text
   let steps = delta.steps ?? message.steps
+  const timeline = delta.timeline ? mergeTimelineFragment(message.timeline, delta.timeline) : message.timeline
   if (delta.stepId) {
     const step = steps?.find((item) => item.id === delta.stepId)
     if (!step || (step.detail || '').length < delta.offset) return current
@@ -32,7 +34,7 @@ export function applyMessageDelta(current: DesktopSnapshot | null, event: AstraE
       ? {
           ...item,
           updatedAt: delta.updatedAt,
-          messages: item.messages.map((entry) => entry === message ? { ...entry, text, steps, status: 'streaming' } : entry),
+          messages: item.messages.map((entry) => entry === message ? { ...entry, text, steps, timeline, status: 'streaming' } : entry),
         }
       : item),
   }

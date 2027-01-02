@@ -2,6 +2,7 @@ import { isUiLanguage, setUiLanguage, ui } from '@shared/ui-language'
 import { MAX_CONVERSATION_REFERENCES, MAX_FILE_ATTACHMENTS } from '@shared/constants'
 import { isPreviewableRemoteDocument } from '@shared/files'
 import { shouldNotifyTurnResult } from '@shared/notifications'
+import { appendTimelineText, finalizeTimeline, recordTimelineInterjection, recordTimelineStep } from '@shared/turn-timeline'
 import { app, BrowserWindow, clipboard, dialog, powerMonitor, protocol, shell } from 'electron'
 import electronUpdater from 'electron-updater'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -1552,10 +1553,15 @@ async function handleNotification(conversationId: string, current: AstraProcess,
     const message = streamingMessage(conversation)
     if (message.role !== 'assistant') return
     const offset = message.text.length
-    if (!offset) startMessageStep(messageSteps(message), now, crypto.randomUUID())
+    if (!offset) {
+      startMessageStep(messageSteps(message), now, crypto.randomUUID())
+      const step = message.steps?.at(-1)
+      if (step) recordTimelineStep(message, step.id)
+    }
     message.text += delta
     message.status = 'streaming'
-    messageDelta = { messageId: message.id, updatedAt: now, offset, text: delta, ...(!offset && { steps: message.steps }) }
+    const timeline = appendTimelineText(message, offset, delta)
+    messageDelta = { messageId: message.id, updatedAt: now, offset, text: delta, timeline, ...(!offset && { steps: message.steps }) }
   } else if (method === 'item/reasoning/textDelta') {
     const delta = params.delta || params.text
     if (typeof delta !== 'string' || !delta) return
@@ -1566,7 +1572,8 @@ async function handleNotification(conversationId: string, current: AstraProcess,
     const text = appendThinkingDetail(step, delta)
     message.status = 'streaming'
     if (text) {
-      messageDelta = { messageId: message.id, updatedAt: now, offset, text, stepId: step.id, ...(!offset && { steps: message.steps }) }
+      const timeline = recordTimelineStep(message, step.id)
+      messageDelta = { messageId: message.id, updatedAt: now, offset, text, stepId: step.id, timeline, ...(!offset && { steps: message.steps }) }
     } else {
       if (resumedOutput) void broadcast()
       return
@@ -1574,13 +1581,18 @@ async function handleNotification(conversationId: string, current: AstraProcess,
   } else if ((method === 'item/started' || method === 'item/completed') && (params.item as { type?: unknown })?.type === 'reasoning') {
     const message = streamingMessage(conversation)
     if (message.role !== 'assistant') return
-    const changed = method === 'item/completed'
-      ? completeThinkingStep(messageSteps(message), now)
-      : startThinkingStep(messageSteps(message), now, crypto.randomUUID())
+    let changed: boolean
+    if (method === 'item/completed') {
+      changed = completeThinkingStep(messageSteps(message), now)
+    } else {
+      const step = startThinkingStep(messageSteps(message), now, crypto.randomUUID())
+      recordTimelineStep(message, step.id)
+      changed = true
+    }
     if (changed || resumedOutput) void broadcast()
     return
   } else if (method === 'item/started') {
-    const item = params.item as { type?: string; name?: string; tool?: string; arguments?: { description?: string; command?: string }; input?: { description?: string; command?: string } }
+    const item = params.item as { id?: string; type?: string; name?: string; tool?: string; arguments?: { description?: string; command?: string }; input?: { description?: string; command?: string } }
     if (item?.type === 'dynamicToolCall') {
       const message = streamingMessage(conversation)
       if (message.role !== 'assistant') return
@@ -1590,10 +1602,12 @@ async function handleNotification(conversationId: string, current: AstraProcess,
       const command = [item.arguments?.command, item.input?.command]
         .find((value) => typeof value === 'string' && value.trim()) || ''
       const detail = description || command
-      const id = crypto.randomUUID()
+      const id = typeof item.id === 'string' && item.id ? item.id : crypto.randomUUID()
+      if (message.steps?.some((step) => step.id === id)) return
       message.tools.push({ id, name, description: detail, status: 'running' })
       const automationAction = /astra-desktop-automate\s+([a-z_]+)/i.exec(detail)?.[1]
       const step = startToolStep(messageSteps(message), automationAction || name, description, now, id, command)
+      recordTimelineStep(message, step.id)
       step.toolName = name
       if (name === 'agent') {
         const controlAction = isSubagentControlAction(description)
@@ -1700,8 +1714,10 @@ async function handleNotification(conversationId: string, current: AstraProcess,
     const message = [...conversation.messages].reverse().find((item) => item.role === 'assistant')
     let outcomeMessage = message
     if (message) {
-      if (status === 'completed') message.status = 'completed'
-      else if (interrupted) message.status = 'interrupted'
+      if (status === 'completed') {
+        message.status = 'completed'
+        finalizeTimeline(message)
+      } else if (interrupted) message.status = 'interrupted'
       else if (message.status === 'streaming') message.status = 'interrupted'
       completeRunningSteps(messageSteps(message), status === 'completed' ? 'completed' : 'failed', now)
       for (const tool of message.tools) {
@@ -3784,8 +3800,11 @@ async function sendMessage(
     }
     if (live) guidanceOwners.set(message, live)
     const assistantIndex = live ? conversation.messages.lastIndexOf(streamingMessage(conversation)) : -1
-    if (assistantIndex >= 0) conversation.messages.splice(assistantIndex, 0, message)
-    else conversation.messages.push(message)
+    if (assistantIndex >= 0) {
+      const assistant = conversation.messages[assistantIndex]
+      if (assistant.role === 'assistant') recordTimelineInterjection(assistant, message.id)
+      conversation.messages.splice(assistantIndex, 0, message)
+    } else conversation.messages.push(message)
     const titleSource = prompt || (references.length ? `接续 ${references[0].title}` : `文件附件 × ${attachments.length}`)
     if (!conversation.titleOverride && conversation.title === 'New conversation') {
       const fallbackTitle = fallbackConversationTitle(titleSource)

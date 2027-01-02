@@ -177,6 +177,34 @@ export interface MessageBookmark {
   unavailable?: boolean
 }
 
+export type TurnTimelineFragment =
+  | {
+      id: string
+      sequence: number
+      kind: 'text'
+      messageId: string
+      start: number
+      end: number
+    }
+  | {
+      id: string
+      sequence: number
+      kind: 'steps'
+      stepIds: string[]
+    }
+  | {
+      id: string
+      sequence: number
+      kind: 'interjection'
+      messageId: string
+    }
+
+export type TurnTimeline = {
+  version: 1
+  fragments: TurnTimelineFragment[]
+  finalFragmentId?: string
+}
+
 export type ChatMessage = {
   id: string
   role: MessageRole
@@ -202,6 +230,7 @@ export type ChatMessage = {
   conversationReferences?: ConversationReference[]
   workspaceDigestSources?: WorkspaceDigestSource[]
   attachments?: FileAttachment[]
+  timeline?: TurnTimeline
 }
 
 export type TokenUsage = {
@@ -1158,6 +1187,7 @@ export interface MessageStreamDelta {
   text: string
   stepId?: string
   steps?: RunStep[]
+  timeline?: TurnTimelineFragment
 }
 
 export type DocumentsAccessStatus = 'unknown' | 'granted' | 'denied' | 'unavailable'
