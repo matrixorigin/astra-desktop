@@ -510,9 +510,15 @@ function AttachmentFileRow({
   )
 }
 
+export type MessageTimelinePart =
+  | { id: string; kind: 'text'; text: string; outcome: boolean }
+  | { id: string; kind: 'steps'; steps: RunStep[]; outcome: boolean }
+
 export const MessageView = memo(function MessageView({
   message,
   recapCard,
+  timelinePart,
+  anchor = true,
   onOpenLink,
   onOpenDocument,
   baseDirectory,
@@ -533,6 +539,8 @@ export const MessageView = memo(function MessageView({
 }: {
   message: ChatMessage
   recapCard?: ReactNode
+  timelinePart?: MessageTimelinePart
+  anchor?: boolean
   onOpenLink: (href: string, baseDirectory?: string) => void
   onOpenDocument: (path: string) => void
   baseDirectory?: string
@@ -601,31 +609,36 @@ export const MessageView = memo(function MessageView({
       </article>
     )
   }
+  const text = timelinePart?.kind === 'text' ? timelinePart.text : timelinePart ? '' : message.text
+  const steps = timelinePart?.kind === 'steps' ? timelinePart.steps : timelinePart ? [] : message.steps
+  const tools = timelinePart ? [] : message.tools
+  const outcome = !timelinePart || timelinePart.outcome
+  const streaming = message.status === 'streaming'
   return (
-    <article className="assistant-message" id={`message-${message.id}`} data-message-id={message.id}>
+    <article className="assistant-message" id={anchor ? `message-${message.id}` : undefined} data-message-id={anchor ? message.id : undefined} data-timeline-fragment={timelinePart?.id}>
       <div className="assistant-avatar"><AstraMark size={19} /></div>
       <div className="assistant-body">
         <div className="assistant-name">{agentName || 'Astra'}</div>
-        <MessageReferences references={message.conversationReferences} workspaceDigestSources={message.workspaceDigestSources} />
-        {message.steps && message.steps.length > 0 ? (
-          <RunSteps steps={message.steps} streaming={message.status === 'streaming'} status={message.status} conversationId={conversationId} subagents={subagents} onOpenLink={handleOpenLink} baseDirectory={baseDirectory} onLinkAction={onLinkAction} />
-        ) : message.tools.length > 0 && (
-          <ToolList tools={message.tools} streaming={message.status === 'streaming'} />
+        {outcome && <MessageReferences references={message.conversationReferences} workspaceDigestSources={message.workspaceDigestSources} />}
+        {steps && steps.length > 0 ? (
+          <RunSteps steps={steps} streaming={streaming} status={message.status} conversationId={conversationId} subagents={subagents} onOpenLink={handleOpenLink} baseDirectory={baseDirectory} onLinkAction={onLinkAction} />
+        ) : tools.length > 0 && (
+          <ToolList tools={tools} streaming={streaming} />
         )}
-        {message.text ? (
-          <ReplyQuote onQuote={message.status !== 'streaming' && onQuoteReply ? (text) => onQuoteReply(message.id, text) : undefined}>
-            <MarkdownContent content={message.text} onOpenLink={handleOpenLink} baseDirectory={baseDirectory} onLinkAction={onLinkAction} />
+        {text ? (
+          <ReplyQuote onQuote={!streaming && outcome && onQuoteReply ? (selected) => onQuoteReply(message.id, selected) : undefined}>
+            <MarkdownContent content={text} onOpenLink={handleOpenLink} baseDirectory={baseDirectory} onLinkAction={onLinkAction} />
           </ReplyQuote>
-        ) : message.status === 'streaming' ? (
+        ) : streaming && !timelinePart ? (
           <div className="thinking-indicator" role="status" aria-live="polite" aria-label={ui("Astra 正在思考")}>
             <span /><span /><span /><em>{ui("正在思考")}</em>
           </div>
         ) : null}
-        {(recapCard || message.changes) && <div className="task-recap">
+        {outcome && (recapCard || message.changes) && <div className="task-recap">
           {message.changes && <ChangeSummaryCard conversationId={conversationId} changeSet={message.changes} onCommentDraft={onDiffCommentDraft} />}
           {recapCard}
         </div>}
-        {message.attachments && message.attachments.length > 0 && (
+        {outcome && message.attachments && message.attachments.length > 0 && (
           <div className="message-attachments" aria-label={ui("消息附件")}>
             {message.attachments.map((attachment) => (
               <div key={attachment.id}>
@@ -637,10 +650,10 @@ export const MessageView = memo(function MessageView({
             ))}
           </div>
         )}
-        {(message.text || message.tools.length > 0) && message.status !== 'streaming' && (
-          <MessageActions text={message.text} message={message} handlers={{ onRegenerateMessage, onBranchMessage, canRetry, bookmarked, onBookmarkMessage }} />
+        {outcome && (text || tools.length > 0) && !streaming && (
+          <MessageActions text={text} message={message} handlers={{ onRegenerateMessage, onBranchMessage, canRetry, bookmarked, onBookmarkMessage }} />
         )}
-        {message.usage && (
+        {outcome && message.usage && (
           <div className="message-usage">{ui("输入") + " "}{message.usage.input.toLocaleString()}{" " + ui("· 输出") + " "}{message.usage.output.toLocaleString()} tokens</div>
         )}
       </div>

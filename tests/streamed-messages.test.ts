@@ -81,6 +81,25 @@ describe('desktop message deltas', () => {
     expect(applyMessageDelta(current, event({ revision: 2_049, offset: 2_047 }))).toBe(current)
   })
 
+  it('extends one timeline text fragment without duplicating a repeated delta', () => {
+    const fragment = {
+      id: 'response:text:0', sequence: 1, kind: 'text' as const,
+      messageId: 'response', start: 0, end: 1,
+    }
+    let current = applyMessageDelta(snapshot(), event({ revision: 2, offset: 0, text: '`', timeline: fragment }))!
+    expect(current.conversations[0].messages[1].timeline?.fragments).toEqual([fragment])
+    current = applyMessageDelta(current, event({
+      revision: 3, offset: 1, text: '`code`',
+      timeline: { ...fragment, end: 7 },
+    }))!
+    const repeated = applyMessageDelta(current, event({
+      revision: 4, offset: 0, text: '``code`',
+      timeline: { ...fragment, end: 7 },
+    }))!
+    expect(repeated.conversations[0].messages[1].text).toBe('``code`')
+    expect(repeated.conversations[0].messages[1].timeline?.fragments).toEqual([{ ...fragment, end: 7 }])
+  })
+
   it('extends a reasoning step once and prefers a newer authoritative snapshot', () => {
     const step = { id: 'reason', kind: 'thinking' as const, title: 'Thinking', detail: 'first', status: 'running' as const, startedAt: now }
     const first = applyMessageDelta(snapshot(), event({ revision: 2, steps: [step], stepId: step.id, text: 'first' }))!
