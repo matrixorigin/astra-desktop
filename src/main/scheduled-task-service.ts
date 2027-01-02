@@ -2,6 +2,8 @@ import type {
   ScheduledTask,
   ScheduledTaskInput,
   ScheduledTaskPatch,
+  ScheduledTaskNotificationDecision,
+  ScheduledTaskNotificationPolicy,
   ScheduledTaskPermissionMode,
   ScheduledTaskRun,
   ScheduledTaskRunStatus,
@@ -17,10 +19,12 @@ import {
   nextRunAfter,
   summarizeMissedOccurrences,
 } from './task-schedule'
+import { evaluateScheduledResult, SCHEDULED_NOTIFICATION_RECEIPT_RETENTION } from './scheduled-result-policy'
 
 export interface ScheduledTaskStoreData {
   scheduledTasks?: ScheduledTask[]
   scheduledRuns?: ScheduledTaskRun[]
+  scheduledNotificationReceipts?: string[]
   workspaces: Array<{ id: string; available?: boolean }>
   conversations?: Array<{
     id: string
@@ -57,6 +61,7 @@ export interface ScheduledTaskRunSettlement {
   summary?: string
   error?: string
   approvalOutcome?: 'allowed_once' | 'denied' | 'timed_out'
+  comparison?: unknown
 }
 
 /** Extra persisted metadata; the shared run shape remains unchanged. */
@@ -67,6 +72,7 @@ export interface ScheduledTaskRunSnapshot extends ScheduledTaskRun {
 export interface ScheduledTaskServiceCallbacks {
   onRunChange?: (run: ScheduledTaskRun) => void
   onApprovalRequired?: (task: ScheduledTask, run: ScheduledTaskRun) => void
+  onNotification?: (task: ScheduledTask, run: ScheduledTaskRun, decision: ScheduledTaskNotificationDecision) => void
   onError?: (error: unknown) => void
 }
 
@@ -83,7 +89,8 @@ export interface ScheduledTaskServiceOptions {
 const ACTIVE_STATUSES = new Set<ScheduledTaskRunStatus>(['queued', 'running', 'waiting_approval'])
 const TERMINAL_STATUSES = new Set<ScheduledTaskRunStatus>(['completed', 'failed', 'interrupted', 'skipped'])
 const PERMISSION_MODES = new Set<ScheduledTaskPermissionMode>(['plan', 'deny', 'prompt', 'auto'])
-const EXECUTION_FIELDS = ['name', 'prompt', 'workspaceId', 'model', 'reasoningEffort', 'permissionMode', 'schedule'] as const
+const EXECUTION_FIELDS = ['name', 'prompt', 'workspaceId', 'model', 'reasoningEffort', 'permissionMode', 'schedule', 'notificationPolicy'] as const
+const NOTIFICATION_MODES = new Set(['always', 'changed', 'errors', 'daily_summary'])
 const scheduleAutoAuthorization = '请先在对话中手动开启自动审批或完全访问，或者在定时任务界面修改权限。'
 
 const systemClock: ScheduledTaskClock = {
@@ -102,6 +109,10 @@ function nonEmptyString(value: unknown): value is string {
 
 function validIso(value: unknown): value is string {
   return typeof value === 'string' && Number.isFinite(Date.parse(value))
+}
+
+function validTime(value: unknown): value is string {
+  return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)
 }
 
 function errorMessage(error: unknown): string {
@@ -191,6 +202,25 @@ export class ScheduledTaskService {
     }
   }
 
+  private rememberDecision(run: ScheduledTaskRun, decision: ScheduledTaskNotificationDecision): boolean {
+    run.notificationDecisions = [...(run.notificationDecisions ?? []).filter((item) => item.key !== decision.key), decision].slice(-8)
+    this.data.scheduledNotificationReceipts ??= []
+    if (this.data.scheduledNotificationReceipts.includes(decision.key)) return false
+    this.data.scheduledNotificationReceipts.push(decision.key)
+    this.data.scheduledNotificationReceipts = this.data.scheduledNotificationReceipts.slice(-SCHEDULED_NOTIFICATION_RECEIPT_RETENTION)
+    return decision.deliver
+  }
+
+  private emitNotification(task: ScheduledTask, run: ScheduledTaskRun): void {
+    const decision = run.notificationDecisions?.at(-1)
+    if (!decision?.deliver) return
+    try {
+      this.callbacks.onNotification?.(structuredClone(task), structuredClone(run), structuredClone(decision))
+    } catch (error) {
+      this.reportError(error)
+    }
+  }
+
   private reportError(error: unknown): void {
     try {
       this.callbacks.onError?.(error)
@@ -229,8 +259,23 @@ export class ScheduledTaskService {
       throw new Error('reasoningEffort must be a non-empty string.')
     }
     if (input.enabled !== undefined && typeof input.enabled !== 'boolean') throw new Error('enabled must be a boolean.')
+    if (input.clientRequestId !== undefined && (!nonEmptyString(input.clientRequestId) || input.clientRequestId.length > 128)) {
+      throw new Error('clientRequestId must be a non-empty string no longer than 128 characters.')
+    }
+    if (input.notificationPolicy !== undefined) this.validateNotificationPolicy(input.notificationPolicy)
     assertValidSchedule(input.schedule)
     this.requireWorkspace(input.workspaceId)
+  }
+
+  private validateNotificationPolicy(policy: ScheduledTaskNotificationPolicy): void {
+    if (!isRecord(policy) || !NOTIFICATION_MODES.has(policy.mode)) throw new Error('Invalid scheduled task notification mode.')
+    if (policy.comparisonFields !== undefined && (!Array.isArray(policy.comparisonFields) || policy.comparisonFields.length > 32
+      || policy.comparisonFields.some((field) => !nonEmptyString(field) || field.length > 128))) {
+      throw new Error('comparisonFields must contain at most 32 non-empty field names.')
+    }
+    if (policy.mode === 'daily_summary' && !validTime(policy.dailyTime)) {
+      throw new Error('daily_summary requires dailyTime in HH:mm format.')
+    }
   }
 
   private normalizeLoadedTasks(): void {
@@ -252,7 +297,7 @@ export class ScheduledTaskService {
         || !nonEmptyString(task.model)
         || !PERMISSION_MODES.has(task.permissionMode)
         || typeof task.enabled !== 'boolean'
-        || !validIso(task.nextRunAt)
+        || !(validIso(task.nextRunAt) || (task.schedule?.kind === 'once' && task.nextRunAt === null))
         || !validIso(task.createdAt)
         || !validIso(task.updatedAt)
       ) {
@@ -320,6 +365,16 @@ export class ScheduledTaskService {
       this.validateInput(input)
       const permissionMode = normalizeScheduledTaskPermissionMode(input.permissionMode)
       if (scope && !scope.allowAuto && permissionMode === 'auto') throw new Error(scheduleAutoAuthorization)
+      if (input.clientRequestId) {
+        const duplicate = this.tasks.find((item) => item.clientRequestId === input.clientRequestId && item.moiOwner === moiOwner)
+        if (duplicate) {
+          if (duplicate.prompt !== input.prompt || duplicate.workspaceId !== input.workspaceId
+            || JSON.stringify(duplicate.schedule) !== JSON.stringify(input.schedule)) {
+            throw new Error('clientRequestId was already used for a different scheduled task.')
+          }
+          return structuredClone(duplicate)
+        }
+      }
       const now = this.nowIso()
       const task: ScheduledTask = {
         id: this.newId('task'),
@@ -335,6 +390,9 @@ export class ScheduledTaskService {
         createdAt: now,
         updatedAt: now,
         moiOwner,
+        ...(input.sourceMessageId ? { sourceMessageId: input.sourceMessageId } : {}),
+        ...(input.clientRequestId ? { clientRequestId: input.clientRequestId } : {}),
+        ...(input.notificationPolicy ? { notificationPolicy: structuredClone(input.notificationPolicy) } : {}),
       }
       await this.saveTask(task)
       return structuredClone(task)
@@ -370,11 +428,20 @@ export class ScheduledTaskService {
         permissionMode,
         schedule: patch.schedule ?? task.schedule,
         enabled: patch.enabled ?? task.enabled,
+        ...(patch.clientRequestId ?? task.clientRequestId ? { clientRequestId: patch.clientRequestId ?? task.clientRequestId } : {}),
+        ...(patch.sourceMessageId ?? task.sourceMessageId ? { sourceMessageId: patch.sourceMessageId ?? task.sourceMessageId } : {}),
+        ...(patch.notificationPolicy ?? task.notificationPolicy ? { notificationPolicy: patch.notificationPolicy ?? task.notificationPolicy } : {}),
       }
       this.validateInput(next)
       const updated = { ...task, ...next, enabled: next.enabled ?? task.enabled, updatedAt: this.nowIso() }
       if (patch.schedule !== undefined || patch.enabled === true) {
         updated.nextRunAt = nextRunAfter(updated.schedule, updated.updatedAt)
+        delete updated.missedOnce
+      }
+      if (patch.prompt !== undefined || patch.workspaceId !== undefined || patch.notificationPolicy?.comparisonFields !== undefined) {
+        // Comparison scope changed: a new success must explicitly establish a fresh baseline.
+        delete updated.comparisonBaseline
+        delete updated.consecutiveFailure
       }
       delete updated.lastError
       await this.saveTask(updated, task)
@@ -415,6 +482,10 @@ export class ScheduledTaskService {
       const scope = this.options.authScope?.()
       if (scope === null || (scope && task.moiOwner !== scope.owner)) throw new Error('定时任务不属于当前 MOI 账号。')
       this.requireWorkspace(task.workspaceId)
+      const scheduledFor = task.schedule.kind === 'once' ? new Date(task.schedule.at).toISOString() : undefined
+      const existing = scheduledFor ? this.runs.find((run) => run.taskId === task.id && run.scheduledFor === scheduledFor) : undefined
+      if (existing) return structuredClone(existing)
+      if (task.schedule.kind === 'once' && task.nextRunAt === null) throw new Error('This one-time occurrence was already consumed.')
       if (this.activeRunId) throw new Error('Another scheduled task run is already active.')
       let busy = false
       try {
@@ -424,18 +495,17 @@ export class ScheduledTaskService {
       }
       if (busy) throw new Error('Workspace is busy; wait for the current task to finish.')
       const now = this.nowIso()
-      const run = this.makeRun(task, 'manual', undefined, now, scope?.generation)
-      this.reserve(run)
-      this.runs.push(run)
+      const { run } = this.reserveOccurrence(task, 'manual', scheduledFor, now, scope?.generation)
       try {
-        await this.save() // A queued run is durable before the launcher is called.
+        await this.save() // The occurrence and queued run are durable before any side effect.
       } catch (error) {
-        this.release(run.id)
-        this.runs.splice(this.runs.indexOf(run), 1)
+        this.rollbackReservation(task, run)
         throw error
       }
       this.notifyRun(run)
-      if (task.permissionMode === 'deny') {
+      if (task.schedule.kind === 'once' && task.schedule.action === 'remind') {
+        await this.finishRun(run.id, { status: 'completed', summary: task.prompt })
+      } else if (task.permissionMode === 'deny') {
         await this.finishRun(run.id, {
           status: 'skipped',
           error: 'Execution denied by the task permission mode.',
@@ -452,15 +522,19 @@ export class ScheduledTaskService {
     return this.enqueue(async () => {
       const now = this.clock.now()
       const nowIso = now.toISOString()
-      const due = this.tasks.filter((task) => task.enabled && Date.parse(task.nextRunAt) <= now.getTime())
-        .sort((a, b) => Date.parse(a.nextRunAt) - Date.parse(b.nextRunAt))
+      const due = this.tasks.filter((task) => task.enabled && task.nextRunAt !== null && Date.parse(task.nextRunAt) <= now.getTime())
+        .sort((a, b) => Date.parse(a.nextRunAt!) - Date.parse(b.nextRunAt!))
       for (const task of due) {
         if (this.activeRunId) break
         const scope = this.options.authScope?.()
         if (scope === null || (scope && task.moiOwner !== scope.owner)) continue
         if (this.runs.some((run) => run.taskId === task.id && ACTIVE_STATUSES.has(run.status))) continue
         assertValidSchedule(task.schedule)
-        const cursor = Date.parse(task.nextRunAt)
+        if (task.schedule.kind === 'once') {
+          if (await this.tickOnce(task, now, scope?.generation)) break
+          continue
+        }
+        const cursor = Date.parse(task.nextRunAt!)
         if (!Number.isFinite(cursor)) continue
         const missed = summarizeMissedOccurrences(task.schedule, new Date(cursor - 1), now)
         if (!missed.count || !missed.last) continue
@@ -483,10 +557,12 @@ export class ScheduledTaskService {
         }
         const workspaceExists = this.data.workspaces.some((workspace) => workspace.id === task.workspaceId)
         if (slot.action === 'skip' || busy || !workspaceExists || task.permissionMode === 'deny') {
-          const skipped = this.makeRun(task, missed.count > 1 ? 'catch_up' : 'scheduled', slot.scheduledFor, nowIso, scope?.generation)
+          const { run: skipped, existing } = this.reserveOccurrence(
+            task, missed.count > 1 ? 'catch_up' : 'scheduled', slot.scheduledFor, nowIso, scope?.generation, slot.missedCount,
+          )
+          if (existing) continue
           skipped.status = 'skipped'
           skipped.finishedAt = nowIso
-          skipped.missedCount = slot.missedCount
           skipped.error = !workspaceExists
             ? 'Scheduled task workspace does not exist.'
             : busy
@@ -495,21 +571,19 @@ export class ScheduledTaskService {
                 ? 'Execution denied by the task permission mode.'
                 : 'All missed occurrences are older than the 24-hour catch-up window.'
           if (!busy && workspaceExists && task.permissionMode === 'deny') skipped.approvalOutcome = 'denied'
-          this.runs.push(skipped)
+          this.release(skipped.id)
           await this.save()
           this.notifyRun(skipped)
           continue
         }
 
         const trigger: ScheduledTaskRunTrigger = slot.scheduledFor === nowIso ? 'scheduled' : 'catch_up'
-        const run = this.makeRun(task, trigger, slot.scheduledFor, nowIso, scope?.generation, slot.missedCount)
-        this.reserve(run)
-        this.runs.push(run)
+        const { run, existing } = this.reserveOccurrence(task, trigger, slot.scheduledFor, nowIso, scope?.generation, slot.missedCount)
+        if (existing) continue
         try {
           await this.save()
         } catch (error) {
-          this.release(run.id)
-          this.runs.splice(this.runs.indexOf(run), 1)
+          this.rollbackReservation(task, run)
           throw error
         }
         this.notifyRun(run)
@@ -517,6 +591,116 @@ export class ScheduledTaskService {
         break
       }
     })
+  }
+
+  private async tickOnce(task: ScheduledTask, now: Date, moiGeneration?: string): Promise<boolean> {
+    if (task.schedule.kind !== 'once') return false
+    const schedule = task.schedule
+    const scheduledFor = new Date(schedule.at).toISOString()
+    const nowIso = now.toISOString()
+    const late = now.getTime() - Date.parse(scheduledFor) > SCHEDULE_POLL_INTERVAL_MS
+    const windowMs = (schedule.catchUpWindowMinutes ?? 1440) * 60_000
+    const outsideWindow = late && now.getTime() - Date.parse(scheduledFor) > windowMs
+    const needsConfirmation = late && schedule.missedPolicy === 'ask'
+    const shouldSkip = late && (schedule.missedPolicy === 'skip' || (schedule.missedPolicy === 'catch_up' && outsideWindow))
+    const trigger: ScheduledTaskRunTrigger = late ? 'catch_up' : 'scheduled'
+
+    if (!needsConfirmation && !shouldSkip && schedule.action === 'execute') {
+      const workspaceExists = this.data.workspaces.some((workspace) => workspace.id === task.workspaceId)
+      let busy = !workspaceExists
+      try {
+        if (workspaceExists) busy = await this.busyChecker(task.workspaceId)
+      } catch {
+        busy = true
+      }
+      if (busy || task.permissionMode === 'deny') {
+        const { run, existing } = this.reserveOccurrence(task, trigger, scheduledFor, nowIso, moiGeneration, late ? 1 : undefined)
+        if (existing) return false
+        this.release(run.id)
+        await this.finishRun(run.id, {
+          status: 'skipped',
+          error: !workspaceExists ? 'Scheduled task workspace does not exist.'
+            : task.permissionMode === 'deny' ? 'Execution denied by the task permission mode.'
+              : 'Workspace is busy; the one-time occurrence was skipped.',
+          ...(task.permissionMode === 'deny' ? { approvalOutcome: 'denied' as const } : {}),
+        })
+        return false
+      }
+    }
+
+    const { run, existing } = this.reserveOccurrence(task, trigger, scheduledFor, nowIso, moiGeneration, late ? 1 : undefined)
+    if (existing) {
+      task.nextRunAt = null
+      task.enabled = false
+      await this.save()
+      return false
+    }
+    if (needsConfirmation) {
+      run.status = 'skipped'
+      run.finishedAt = nowIso
+      run.resolutionRequired = true
+      run.error = outsideWindow ? 'The catch-up window expired; explicit confirmation is required.' : 'The occurrence was missed; explicit confirmation is required.'
+      task.missedOnce = { scheduledFor, detectedAt: nowIso, runId: run.id }
+      const deliver = this.rememberDecision(run, {
+        key: `scheduled-run:${run.id}:missed`, deliver: true, banner: true, sound: true, unread: true,
+        reason: run.error, createdAt: nowIso,
+      })
+      this.release(run.id)
+      await this.save()
+      this.notifyRun(run)
+      if (deliver) this.emitNotification(task, run)
+      return false
+    }
+    try {
+      await this.save()
+    } catch (error) {
+      this.rollbackReservation(task, run)
+      throw error
+    }
+    this.notifyRun(run)
+    if (shouldSkip) await this.finishRun(run.id, { status: 'skipped', error: 'The missed one-time occurrence was skipped by policy.' })
+    else if (schedule.action === 'remind') await this.finishRun(run.id, { status: 'completed', summary: task.prompt })
+    else {
+      void this.launch(run)
+      return true
+    }
+    return false
+  }
+
+  /** Single reservation path for scheduled, catch-up and manual occurrences. */
+  private reserveOccurrence(
+    task: ScheduledTask,
+    trigger: ScheduledTaskRunTrigger,
+    scheduledFor: string | undefined,
+    now: string,
+    moiGeneration?: string,
+    missedCount?: number,
+  ): { run: ScheduledTaskRunSnapshot; existing?: ScheduledTaskRun } {
+    const existing = scheduledFor
+      ? this.runs.find((run) => run.taskId === task.id && run.scheduledFor === scheduledFor)
+      : undefined
+    if (existing) return { run: existing as ScheduledTaskRunSnapshot, existing }
+    const run = this.makeRun(task, trigger, scheduledFor, now, moiGeneration, missedCount)
+    if (task.schedule.kind === 'once') {
+      task.nextRunAt = null
+      task.enabled = false
+      task.updatedAt = now
+      delete task.missedOnce
+      run.submissionState = task.schedule.action === 'execute' ? 'queued' : undefined
+    }
+    this.reserve(run)
+    this.runs.push(run)
+    return { run }
+  }
+
+  private rollbackReservation(task: ScheduledTask, run: ScheduledTaskRun): void {
+    this.release(run.id)
+    const index = this.runs.indexOf(run)
+    if (index >= 0) this.runs.splice(index, 1)
+    if (task.schedule.kind === 'once' && !this.runs.some((item) => item.taskId === task.id && item.scheduledFor === run.scheduledFor)) {
+      task.nextRunAt = new Date(task.schedule.at).toISOString()
+      task.enabled = true
+    }
   }
 
   private makeRun(
@@ -580,6 +764,8 @@ export class ScheduledTaskService {
       if (ACTIVE_STATUSES.has(run.status)) await this.settle(run.id, { status: 'completed' })
     } catch (error) {
       if (ACTIVE_STATUSES.has(run.status)) {
+        // A transport error cannot prove that Astra did not accept a one-time submission.
+        if (task.schedule.kind === 'once' && task.schedule.action === 'execute') run.submissionState = 'unknown'
         await this.settle(run.id, { status: 'failed', error: errorMessage(error) }).catch(() => undefined)
       }
     }
@@ -605,11 +791,59 @@ export class ScheduledTaskService {
       task.lastRunAt ??= run.startedAt ?? now
       if (run.status === 'failed' || run.status === 'interrupted') task.lastError = run.error ?? run.status
       else delete task.lastError
+      if (task.schedule.kind === 'once') {
+        task.nextRunAt = null
+        task.enabled = false
+        delete task.missedOnce
+      }
+      const evaluation = evaluateScheduledResult({ task, run, status: settlement.status, error: settlement.error, comparison: settlement.comparison, now })
+      if (evaluation.comparison) run.comparison = evaluation.comparison
+      run.comparisonResult = evaluation.comparisonResult
+      if (evaluation.baseline) task.comparisonBaseline = evaluation.baseline
+      else delete task.comparisonBaseline
+      if (evaluation.consecutiveFailure) task.consecutiveFailure = evaluation.consecutiveFailure
+      else delete task.consecutiveFailure
+      this.rememberDecision(run, evaluation.notification)
     }
     await this.save()
     this.release(runId)
     this.notifyRun(run)
+    if (task) this.emitNotification(task, run)
     return structuredClone(run)
+  }
+
+  async resolveMissedOnce(runId: string, action: 'run' | 'skip'): Promise<ScheduledTaskRun> {
+    return this.enqueue(async () => {
+      const run = this.runs.find((item) => item.id === runId && item.resolutionRequired)
+      if (!run) throw new Error('No missed one-time occurrence is awaiting confirmation.')
+      const task = this.requireTask(run.taskId)
+      if (task.schedule.kind !== 'once') throw new Error('Only a one-time occurrence can be resolved here.')
+      const scope = this.options.authScope?.()
+      if (scope === null || (scope && task.moiOwner !== scope.owner)) throw new Error('定时任务不属于当前 MOI 账号。')
+      if (action !== 'run' && action !== 'skip') throw new Error('Missed occurrence action must be run or skip.')
+      if (action === 'run') {
+        if (this.activeRunId) throw new Error('Another scheduled task run is already active.')
+        this.requireWorkspace(task.workspaceId)
+        if (await this.busyChecker(task.workspaceId)) throw new Error('Workspace is busy; wait for the current task to finish.')
+      }
+      run.resolutionRequired = undefined
+      delete task.missedOnce
+      if (action === 'skip') {
+        run.error = 'The missed one-time occurrence was skipped by the user.'
+        await this.save()
+        this.notifyRun(run)
+        return structuredClone(run)
+      }
+      run.status = 'queued'
+      run.finishedAt = undefined
+      run.error = undefined
+      this.reserve(run)
+      await this.save()
+      this.notifyRun(run)
+      if (task.schedule.action === 'remind') await this.finishRun(run.id, { status: 'completed', summary: task.prompt })
+      else void this.launch(run)
+      return structuredClone(run)
+    })
   }
 
   async noteApproval(approval: string | { id?: string; scheduledRunId?: string }): Promise<ScheduledTaskRun> {
@@ -628,6 +862,11 @@ export class ScheduledTaskService {
       }
       this.clearApprovalTimer(runId)
       run.status = 'waiting_approval'
+      const task = this.tasks.find((item) => item.id === run.taskId)
+      const deliver = this.rememberDecision(run, {
+        key: `scheduled-run:${run.id}:approval`, deliver: true, banner: true, sound: true, unread: true,
+        reason: '审批需要人工响应，不受普通结果通知策略过滤。', createdAt: this.nowIso(),
+      })
       await this.save()
       const timer = this.clock.setTimeout(() => {
         this.approvalTimers.delete(runId)
@@ -639,13 +878,13 @@ export class ScheduledTaskService {
       }, SCHEDULE_APPROVAL_TIMEOUT_MS)
       this.approvalTimers.set(runId, timer)
       this.notifyRun(run)
-      const task = this.tasks.find((item) => item.id === run.taskId)
       if (task) {
         try {
           this.callbacks.onApprovalRequired?.(structuredClone(task), structuredClone(run))
         } catch (error) {
           this.reportError(error)
         }
+        if (deliver) this.emitNotification(task, run)
       }
       return structuredClone(run)
     })

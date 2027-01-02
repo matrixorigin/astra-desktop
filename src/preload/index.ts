@@ -3,6 +3,7 @@ import type { DesktopApi } from '@shared/types'
 
 const api: DesktopApi = {
   saveTaskTemplate: (workspaceId, id, input) => ipcRenderer.invoke('astra:saveTaskTemplate', workspaceId, id, input),
+  extractTaskReuseDraft: (conversationId, messageId) => ipcRenderer.invoke('astra:extractTaskReuseDraft', conversationId, messageId),
   deleteTaskTemplate: (workspaceId, id) => ipcRenderer.invoke('astra:deleteTaskTemplate', workspaceId, id),
   setMessageBookmark: (conversationId, messageId, saved) => ipcRenderer.invoke('astra:setMessageBookmark', conversationId, messageId, saved),
   readMessageBookmark: (conversationId, messageId) => ipcRenderer.invoke('astra:readMessageBookmark', conversationId, messageId),
@@ -56,6 +57,8 @@ const api: DesktopApi = {
   setScheduledTaskEnabled: (id, enabled) => ipcRenderer.invoke('astra:setScheduledTaskEnabled', id, enabled),
   deleteScheduledTask: (id) => ipcRenderer.invoke('astra:deleteScheduledTask', id),
   runScheduledTaskNow: (id) => ipcRenderer.invoke('astra:runScheduledTaskNow', id),
+  resolveMissedScheduledRun: (runId, action) => ipcRenderer.invoke('astra:resolveMissedScheduledRun', runId, action),
+  resolveScheduleTime: (localAt, timeZone, disambiguation) => ipcRenderer.invoke('astra:resolveScheduleTime', localAt, timeZone, disambiguation),
   cancelScheduledRun: (runId) => ipcRenderer.invoke('astra:cancelScheduledRun', runId),
   listWorkspaceMemories: (workspaceId) => ipcRenderer.invoke('astra:listWorkspaceMemories', workspaceId),
   createWorkspaceMemory: (workspaceId, kind, content) => ipcRenderer.invoke('astra:createWorkspaceMemory', workspaceId, kind, content),

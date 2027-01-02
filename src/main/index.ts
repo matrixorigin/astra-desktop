@@ -96,6 +96,8 @@ import { appendConversationCheckpoint, checkpointContinuationPrompt, checkpointH
 import { isUnresolvedWorkStart, launchAstraWorkContinue, launchAstraWorkStart, markWorkInterrupted, sanitizeWorkDiagnostic, showAstraWork, type WorkProcessOutcome } from './work'
 import { applyDelegatedWorkspacePermission, autoRespondToApproval, bindConversationThread, markQuietTurns, respondToApproval, resolveTurnExecutionContext, scheduledTaskExecution, TurnNotifications, type TurnExecutionContext } from './turn-execution'
 import { ScheduledTaskService } from './scheduled-task-service'
+import { extractTaskReuseDraft } from './task-reuse'
+import { resolveZonedDateTime } from './task-schedule'
 import { findScheduledConversation } from './scheduled-conversation'
 import { VoiceInputService, openVoicePrivacySettings } from './speech-recognition'
 import { isThemeMode, isThemePreset } from '@shared/appearance'
@@ -1251,6 +1253,7 @@ function notifyTurnResult(
   status: 'completed' | 'failed' | 'interrupted',
   collaborationTaskId?: string,
 ): void {
+  if (conversation.scheduledRunId) return
   const { settings } = store.getCurrent()
   if (!shouldNotifyTurnResult({
     status,
@@ -4999,6 +5002,13 @@ function desktopCommands(): DesktopCommands {
       await saveWorkspaceTaskTemplate(moiOwner(auth.session), workspaceId, id, input)
       await broadcast()
     },
+    extractTaskReuseDraft: async (conversationId, messageId) => {
+      const data = await store.load()
+      await conversationPersistence.hydrate()
+      const conversation = data.conversations.find((item) => item.id === conversationId && visibleConversation(item))
+      if (!conversation) throw new Error('找不到可复用的会话。')
+      return extractTaskReuseDraft(conversation, messageId)
+    },
     deleteTaskTemplate: async (workspaceId, id) => {
       await deleteWorkspaceTaskTemplate(moiOwner(auth.session), workspaceId, id)
       await broadcast()
@@ -5066,6 +5076,13 @@ function desktopCommands(): DesktopCommands {
       await broadcast()
       return run
     },
+    resolveMissedScheduledRun: async (runId, action) => {
+      await requireRuntimeAuth()
+      const run = await requireScheduledTaskService().resolveMissedOnce(runId, action)
+      await broadcast()
+      return run
+    },
+    resolveScheduleTime: async (localAt, timeZone, disambiguation) => resolveZonedDateTime(localAt, timeZone, disambiguation),
     cancelScheduledRun,
     listWorkspaceMemories: async (workspaceId) => {
       const data = await store.load()
@@ -5625,6 +5642,16 @@ async function setupFeatureServices(): Promise<void> {
         void broadcast()
       },
       onApprovalRequired: () => void broadcast(),
+      onNotification: (task, run, decision) => {
+        notificationCenter.notify({
+          id: decision.key,
+          kind: run.status === 'failed' ? 'failed' : 'completed',
+          title: task.name,
+          body: decision.reason,
+          scheduledTaskId: task.id,
+          scheduledRunId: run.id,
+        }, store.getCurrent().settings)
+      },
       onError: (error) => console.error('Scheduled task error:', errorText(error)),
     },
   })
