@@ -58,6 +58,7 @@ if (args.includes('chat') && args.includes('--no-resume')) {
 
 let turnSequence = 0
 const liveGuidance = process.env.ASTRA_QA_LIVE_GUIDANCE === '1'
+const uniqueTurnIds = process.env.ASTRA_QA_UNIQUE_TURN_IDS === '1'
 let activeTurn
 const pendingApprovals = new Map()
 const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
@@ -98,7 +99,7 @@ input.on('line', (line) => {
   if (frame.method === 'turn/start') {
     if (process.env.ASTRA_QA_TURN_LOG) appendFileSync(process.env.ASTRA_QA_TURN_LOG, `${JSON.stringify(frame.params.input)}\n`)
     turnSequence += 1
-    const turnId = `fake-turn-${turnSequence}`
+    const turnId = `fake-turn-${uniqueTurnIds ? `${process.pid}-` : ''}${turnSequence}`
     const prompt = promptText(frame.params || {})
     const rejectReturnedAdmissionGate = process.env.ASTRA_QA_RETURNED_ADMISSION_GATE
     if (rejectReturnedAdmissionGate && prompt === '拒绝投递且回退启动失败的测试输入') {

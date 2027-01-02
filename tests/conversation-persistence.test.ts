@@ -28,6 +28,33 @@ describe('conversation persistence', () => {
     await rm(root, { recursive: true, force: true })
   })
 
+  it('retains scoped permissions and queued permission snapshots after a store restart', async () => {
+    const now = '2027-01-02T00:00:00.000Z'
+    const conversation: Conversation = {
+      id: 'scoped-permission', workspaceId: 'workspace', title: 'Scoped permission', model: 'test',
+      permissionMode: 'auto', createdAt: now, updatedAt: now, source: 'astra', messages: [{
+        id: 'queued', role: 'user', text: 'Queued with a restriction', createdAt: now, status: 'queued', tools: [],
+        permission: { mode: 'plan', source: 'session' }, executedPermissionMode: 'plan',
+      }],
+    }
+    await saveAstraConversationSnapshot(conversation)
+    await writeFile(path.join(state.userData, 'workspace.json'), JSON.stringify({
+      workspaces: [{ id: 'workspace', path: root, name: 'project', permissionMode: 'plan' }],
+      conversations: [conversation],
+      settings: { model: 'test', permissionMode: 'prompt', activeWorkspaceId: 'workspace', activeConversationId: conversation.id },
+    }))
+    for (let restart = 0; restart < 2; restart += 1) {
+      const store = new DesktopStore()
+      await new ConversationPersistence(store, () => false).hydrate()
+      expect(store.getCurrent().workspaces[0].permissionMode).toBe('plan')
+      expect(store.getCurrent().conversations[0].permissionMode).toBe('auto')
+      expect(store.getCurrent().conversations[0].messages[0]).toMatchObject({
+        permission: { mode: 'plan', source: 'session' }, executedPermissionMode: 'plan',
+      })
+      expect(store.getCurrent().settings.permissionMode).toBe('prompt')
+    }
+  })
+
   it('keeps an unreadable Codex conversation available for recovery', async () => {
     const sourcePath = path.join(state.userData, 'imports', 'codex', 'conversations', 'broken.json')
     await mkdir(path.dirname(sourcePath), { recursive: true })

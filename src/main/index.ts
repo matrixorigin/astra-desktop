@@ -101,6 +101,8 @@ import { VoiceInputService, openVoicePrivacySettings } from './speech-recognitio
 import { isThemeMode, isThemePreset } from '@shared/appearance'
 import { isCompletionSound } from '@shared/completion-sound'
 import { conversationTargetKey, isAgentImportSource, isImportedConversationSource } from '@shared/types'
+import { normalizeConversationPermissionPatch, normalizePermissionSelection, resolvePermissionSnapshot, resolveQueuedPermission } from '@shared/permissions'
+import { previewSendAction, sendActionNeedsConfirmation } from '@shared/send-preview'
 import { conversationModel, defaultSubagentModel } from '@shared/conversation-model'
 import { summarizeUsage } from '@shared/usage'
 import type {
@@ -113,8 +115,11 @@ import type {
   ChatMessage,
   RunStep,
   ConversationModelSelection,
+  ConversationPermissionPatch,
   ConversationTarget,
+  PermissionSelection,
   SendMessageMode,
+  SendMessagePreviewGuard,
   SendMessageResult,
   CodexImportOptions,
   CodexImportProgress,
@@ -487,6 +492,9 @@ async function snapshot(publish = false): Promise<DesktopSnapshot & { revision: 
     update: updateService?.snapshot(),
     voice: voiceInputService?.snapshot() || { status: 'idle', locale: 'zh-CN', elapsedMs: 0 },
     runningConversationIds: runningConversationIds().filter((id) => visibleIds.has(id)),
+    activeTurnIds: Object.fromEntries([...activeTurns.values()]
+      .filter((turn) => visibleIds.has(turn.conversationId))
+      .map((turn) => [turn.conversationId, turn.turnId])),
     stoppingConversationIds: [...interruptedTurns].filter((id) => visibleIds.has(id) && activeTurns.has(id)),
     liveGuidanceConversationIds: [...activeTurns.values()]
       .filter((turn) => visibleIds.has(turn.conversationId) && !turn.scheduledRunId && turn.process.supportsActiveRunGuidance
@@ -2588,8 +2596,11 @@ async function performCollaborationDispatch(
   return data.collaborationTasks.find((item) => item.id === task.id) || task
 }
 
-async function interruptConversation(conversationId: string): Promise<void> {
+async function interruptConversation(conversationId: string, expectedTurn?: ActiveTurn): Promise<void> {
   const active = activeTurns.get(conversationId)
+  if (expectedTurn && active !== expectedTurn) {
+    throw new Error('当前运行轮次已变化，草稿已保留。请重新预览后再发送。')
+  }
   if (!active) {
     if (startingTurns.has(conversationId)) throw new Error('目标对话正在启动，请稍后取消。')
     return
@@ -3147,7 +3158,9 @@ async function recoverCollaborationTasksAfterRestart(): Promise<void> {
   await Promise.allSettled(plan.resumeConversationIds.map((conversationId) => drainQueuedMessages(conversationId)))
 }
 
-async function createConversation(target = selectedConversationTarget(), revision = authRevision): Promise<Conversation> {
+async function createConversation(
+  target = selectedConversationTarget(), revision = authRevision, permission?: PermissionSelection,
+): Promise<Conversation> {
   const data = await store.load()
   const observed = await requireRuntimeAuth(revision)
   const workspace = data.workspaces.find((item) => item.id === target.workspaceId)
@@ -3171,7 +3184,9 @@ async function createConversation(target = selectedConversationTarget(), revisio
       return empty
     }
     const selection = conversationModel(null, data.settings, models)
-    const id = await startNativeThreadId(workspace, observed.session, revision, resolveTurnExecutionContext(data.settings, undefined, selection))
+    const initialExecution = resolveTurnExecutionContext(data.settings, undefined, selection)
+    initialExecution.permissionMode = resolvePermissionSnapshot(data.settings, workspace, undefined, permission).mode
+    const id = await startNativeThreadId(workspace, observed.session, revision, initialExecution)
     if (!data.workspaces.some((item) => item.id === workspace.id)) throw new Error('工作区已不存在。')
     const now = new Date().toISOString()
     const conversation: Conversation = {
@@ -3180,6 +3195,7 @@ async function createConversation(target = selectedConversationTarget(), revisio
       title: 'New conversation',
       model: selection.model,
       modelSelection: selection,
+      ...(permission?.scope === 'session' ? { permissionMode: permission.mode } : {}),
       messages: [],
       createdAt: now,
       updatedAt: now,
@@ -3263,7 +3279,16 @@ async function startTurn(
       effectiveExecution.model = delegatedAgent.model
       effectiveExecution.reasoningEffort = delegatedAgent.reasoningEffort
     }
+    if (queuedMessage?.permission && !effectiveExecution.scheduledRunId) {
+      const currentPermission = resolvePermissionSnapshot(
+        data.settings,
+        data.workspaces.find((item) => item.id === conversation.workspaceId),
+        conversation,
+      )
+      effectiveExecution.permissionMode = resolveQueuedPermission(queuedMessage.permission, currentPermission).mode
+    }
     applyDelegatedWorkspacePermission(effectiveExecution, conversation.delegatedWorkspace)
+    if (queuedMessage) queuedMessage.executedPermissionMode = effectiveExecution.permissionMode
     if (effectiveExecution.scheduledRunId) assertScheduledRunActive(effectiveExecution.scheduledRunId)
     const collaborationTaskId = queuedMessage?.collaborationTaskId
     const continuationTaskId = queuedMessage?.continuationOfTaskId
@@ -3658,13 +3683,13 @@ function isQueuedInterjection(message: ChatMessage): boolean {
   return message.role === 'user' && message.status === 'queued' && message.interjection === true
 }
 
-async function interruptForInterjection(conversation: Conversation): Promise<void> {
+async function interruptForInterjection(conversation: Conversation, expectedTurn?: ActiveTurn): Promise<void> {
   const active = activeTurns.get(conversation.id)
-  if (!active || pausingForQuit || interruptedTurns.has(conversation.id)
+  if (!active || (expectedTurn && active !== expectedTurn) || pausingForQuit || interruptedTurns.has(conversation.id)
     || interjectionInterrupts.has(active) || !conversation.messages.some(isQueuedInterjection)) return
   interjectionInterrupts.add(active)
   try {
-    await interruptConversation(conversation.id)
+    await interruptConversation(conversation.id, active)
   } catch (error) {
     if (activeTurns.get(conversation.id) !== active) return
     interjectionInterrupts.delete(active)
@@ -3712,11 +3737,14 @@ async function sendMessage(
   revision = authRevision,
   referenceIds: string[] = [],
   draftAttempt?: string,
+  permission?: PermissionSelection,
+  preview?: SendMessagePreviewGuard,
 ): Promise<SendMessageResult> {
   let recorded = false
   let draftTarget: ConversationTarget | undefined
   try {
     const observed = await requireRuntimeAuth(revision)
+    const permissionSelection = normalizePermissionSelection(permission)
     if (draftAttempt !== undefined && (typeof draftAttempt !== 'string' || !/^[\da-f-]{36}$/i.test(draftAttempt))) throw new Error('草稿数据无效。')
     const key = conversationTargetKey(target)
     const owner = draftAttempt ? composerDraftOwner(revision) : undefined
@@ -3729,6 +3757,7 @@ async function sendMessage(
     const prompt = text.trim()
     await conversationPersistence.hydrate()
     let conversation = resolveConversationTarget(target)
+    if (!conversation && target.conversationId) throw new Error('目标会话已不存在或属于其他账号，草稿已保留。')
     if (conversation) {
       assertCollaborationWorkspaceAvailable(conversation)
     }
@@ -3739,15 +3768,61 @@ async function sendMessage(
       throw new Error('此 Codex 会话仅可查看。可重新导入该工作区后续聊。')
     }
     if (!conversation || conversation.resumeUnavailable) {
-      conversation = await createConversation(target, revision)
+      conversation = await createConversation(target, revision, permissionSelection)
       if (!target.conversationId) draftTarget = { workspaceId: conversation.workspaceId, conversationId: conversation.id }
     }
+    let busy = isConversationBusy(conversation.id)
+    let active = activeTurns.get(conversation.id)
+    let intent = interjectionIntent(prompt, mode)
+    let action = previewSendAction({
+      text: prompt,
+      mode,
+      running: busy,
+      canGuide: Boolean(active && !active.scheduledRunId && active.process.supportsActiveRunGuidance
+        && !active.terminalOutcome && !interruptedTurns.has(conversation.id)),
+      hasAttachments: files.length > 0,
+      hasReferences: initialReferences.length > 0,
+      reconnecting: Boolean(active && recoveryOperations.has(active)),
+    })
+    const previewTurn = active
+    const checkPreview = (recheckTurn = false) => {
+      if (preview && (preview.conversationId !== (target.conversationId ?? null) || preview.action !== action
+        || preview.turnId !== (active?.turnId ?? null))) {
+        throw new Error('任务或会话状态已变化，草稿已保留。请核对新的发送方式后重试。')
+      }
+      if (sendActionNeedsConfirmation(prompt, mode, action) && preview?.confirmed !== true) {
+        throw new Error('这条措辞可能停止或改向当前任务，请先确认发送方式。')
+      }
+      if (busy && (action === 'stop' || action === 'redirect' || action === 'replace')
+        && (!active || preview?.turnId !== active.turnId)) {
+        throw new Error('当前运行轮次已变化，草稿已保留。请重新预览后再发送。')
+      }
+      if (recheckTurn && preview && activeTurns.get(conversation!.id) !== previewTurn) {
+        throw new Error('当前运行轮次已变化，草稿已保留。请重新预览后再发送。')
+      }
+    }
+    checkPreview()
     const attachments = await saveFileAttachments(files)
     await requireRuntimeAuth(revision)
-    // Attachment I/O can overlap a conversation deletion or workspace switch.
+    // Attachment I/O can overlap a conversation deletion, workspace switch, or turn transition.
     resolveConversationTarget({ workspaceId: conversation.workspaceId, conversationId: conversation.id })
     assertCollaborationWorkspaceAvailable(conversation)
     const references = resolveConversationReferences(referenceIds, conversation.id)
+    busy = isConversationBusy(conversation.id)
+    active = activeTurns.get(conversation.id)
+    intent = interjectionIntent(prompt, mode)
+    action = previewSendAction({
+      text: prompt,
+      mode,
+      running: busy,
+      canGuide: Boolean(active && !active.scheduledRunId && active.process.supportsActiveRunGuidance
+        && !active.terminalOutcome && !interruptedTurns.has(conversation.id)),
+      hasAttachments: attachments.length > 0,
+      hasReferences: references.length > 0,
+      reconnecting: Boolean(active && recoveryOperations.has(active)),
+    })
+    checkPreview(true)
+    const actionTurn = active
     const legacy = conversation.referencesSeeded ? [] : conversation.references || []
     if (new Set([...legacy, ...references].map((reference) => reference.conversationId)).size > MAX_CONVERSATION_REFERENCES) {
       throw new Error(`本轮最多引用 ${MAX_CONVERSATION_REFERENCES} 个会话，请减少选择后重试。`)
@@ -3757,18 +3832,30 @@ async function sendMessage(
     const previousUpdatedAt = conversation.updatedAt
     if (conversation.archivedAt) delete conversation.archivedAt
     const now = new Date().toISOString()
-    const intent = interjectionIntent(prompt, mode)
-    const busy = isConversationBusy(conversation.id)
-    if (busy && intent === 'stop' && !attachments.length && !references.length) {
-      await interruptConversation(conversation.id)
+    if (busy && action === 'stop') {
+      await interruptConversation(conversation.id, actionTurn)
       consumeDraft()
       return { ok: true, receipt: { action: 'stop' } }
     }
-    const interjection = busy && (intent === 'redirect' || intent === 'replace')
-    const active = activeTurns.get(conversation.id)
-    const textOnlyFollowUp = intent === 'guide' && !attachments.length && !references.length
+    const interjection = busy && (action === 'redirect' || action === 'replace')
+    const textOnlyFollowUp = action === 'guide'
     const live = active && !active.scheduledRunId && textOnlyFollowUp && active.process.supportsActiveRunGuidance
       && !active.terminalOutcome && !interruptedTurns.has(conversation.id) && !recoveryOperations.has(active) ? active : undefined
+    if (permissionSelection?.scope === 'session') conversation.permissionMode = permissionSelection.mode
+    const configuredPermission = resolvePermissionSnapshot(
+      store.getCurrent().settings,
+      workspaceForConversation(conversation),
+      conversation,
+      permissionSelection,
+    )
+    // A returned live supplement may become a queued follow-up. Preserve the active turn's
+    // restriction as well as the currently configured default instead of later re-reading a broader value.
+    const permissionSnapshot = live && active
+      ? resolveQueuedPermission(
+        { mode: active.permissionMode, source: configuredPermission.source === 'turn' ? 'session' : configuredPermission.source },
+        configuredPermission,
+      )
+      : configuredPermission
     const message: ChatMessage = {
       id: draftAttempt ?? crypto.randomUUID(),
       role: 'user',
@@ -3777,6 +3864,7 @@ async function sendMessage(
       ...(live ? { guidance: { turnId: live.turnId, status: 'submitting' } } : { status: 'queued' }),
       tools: [],
       moiGeneration: observed.session?.generation,
+      permission: permissionSnapshot,
       ...(!live && active && textOnlyFollowUp ? { queuedFollowUpToTurnId: active.turnId } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(references.length ? { conversationReferences: references } : {}),
@@ -3793,10 +3881,7 @@ async function sendMessage(
       if (prompt) pendingConversationTitles.set(conversation.id, { messageId: message.id, text: prompt, fallbackTitle })
     }
     conversation.updatedAt = now
-    try {
-      await conversationPersistence.save(conversation)
-    } catch (error) {
-      // No CLI request has been made; let the originating composer keep this input.
+    const rollbackMessage = () => {
       conversation.messages = conversation.messages.filter((entry) => entry.id !== message.id)
       const candidate = pendingConversationTitles.get(conversation.id)
       if (candidate?.messageId === message.id) pendingConversationTitles.delete(conversation.id)
@@ -3805,7 +3890,19 @@ async function sendMessage(
         if (previousArchivedAt) conversation.archivedAt = previousArchivedAt
         conversation.updatedAt = previousUpdatedAt
       }
+    }
+    try {
+      await conversationPersistence.save(conversation)
+    } catch (error) {
+      // No CLI request has been made; let the originating composer keep this input.
+      rollbackMessage()
       throw error
+    }
+    if (interjection && activeTurns.get(conversation.id) !== actionTurn) {
+      // The confirmed turn may finish while its message is being persisted. Never redirect a later turn.
+      rollbackMessage()
+      await conversationPersistence.save(conversation).catch((error) => console.error('Could not roll back stale interjection:', errorText(error)))
+      throw new Error('当前运行轮次已变化，草稿已保留。请重新预览后再发送。')
     }
     recorded = true
     consumeDraft()
@@ -3815,7 +3912,7 @@ async function sendMessage(
       await broadcast()
       return { ok: true, receipt: { action: 'guidance', messageId: message.id } }
     }
-    if (interjection) void interruptForInterjection(conversation)
+    if (interjection) void interruptForInterjection(conversation, actionTurn)
     await store.save()
     await broadcast()
     await drainQueuedMessages(conversation.id)
@@ -3826,6 +3923,25 @@ async function sendMessage(
     const failure = isActiveRunError(error) ? describeTurnError(error) : errorText(error)
     return { ok: false, error: failure, recorded, ...(!recorded && draftTarget ? { draftTarget } : {}) }
   }
+}
+
+async function updateConversationPermission(target: ConversationTarget, input: ConversationPermissionPatch): Promise<void> {
+  const patch = normalizeConversationPermissionPatch(input)
+  const data = await store.load()
+  await requireRuntimeAuth()
+  const workspace = data.workspaces.find((item) => item.id === target.workspaceId)
+  if (!workspace) throw new Error('工作区已不存在。')
+  if (patch.scope === 'workspace') {
+    if (patch.mode) workspace.permissionMode = patch.mode
+    else delete workspace.permissionMode
+  } else {
+    const conversation = resolveConversationTarget(target)
+    if (!conversation) throw new Error('请先新建会话。')
+    if (patch.mode) conversation.permissionMode = patch.mode
+    else delete conversation.permissionMode
+  }
+  await store.save()
+  await broadcast()
 }
 
 async function updateConversationModel(target: ConversationTarget, patch: Partial<ConversationModelSelection>): Promise<void> {
@@ -5219,6 +5335,7 @@ function desktopCommands(): DesktopCommands {
     resendMessage,
     regenerateMessage,
     sendMessage,
+    updateConversationPermission,
     updateConversationModel,
     updateQueuedMessage,
     cancelQueuedMessage,
