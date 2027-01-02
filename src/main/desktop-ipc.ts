@@ -2,7 +2,7 @@ import { productText } from '@shared/ui-language'
 import { ipcMain, type BrowserWindow } from 'electron'
 import type { AstraEvent, DesktopApi, DesktopSnapshot, MessageStreamDelta } from '@shared/types'
 
-export type DesktopCommands = Omit<DesktopApi, Extract<keyof DesktopApi, `on${string}`>>
+export type DesktopCommands = Omit<DesktopApi, Extract<keyof DesktopApi, `on${string}`> | 'startArtifactVersionDrag'>
 
 export class DesktopIpc {
   private revision = 0
