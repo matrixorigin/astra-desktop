@@ -21,7 +21,18 @@ export type ConversationTarget = { workspaceId: string; conversationId: string |
 
 export type SendShortcut = 'enter' | 'command-enter'
 
-export type SendMessageMode = 'steer' | 'queue' | 'redirect' | 'replace'
+export type SendMessageMode = 'steer' | 'guide' | 'queue' | 'redirect' | 'replace'
+export type SendAction = 'send' | 'guide' | 'queue' | 'stop' | 'redirect' | 'replace'
+export type SendMessagePreviewGuard = {
+  conversationId: string | null
+  action: SendAction
+  confirmed?: boolean
+}
+
+export type PermissionSource = 'turn' | 'session' | 'workspace' | 'global'
+export type PermissionSnapshot = { mode: PermissionMode; source: PermissionSource }
+export type PermissionSelection = { scope: 'turn' | 'session'; mode: PermissionMode }
+export type ConversationPermissionPatch = { scope: 'session' | 'workspace'; mode?: PermissionMode }
 
 export type InterjectionReceipt =
   | { action: 'stop' }
@@ -102,6 +113,7 @@ export interface Workspace {
   retainEmpty?: boolean
   instructionsEnabled?: boolean
   conversationContextMode?: WorkspaceConversationContextMode
+  permissionMode?: PermissionMode
   nameCustomized?: boolean
   pinned?: boolean
   emoji?: string
@@ -191,6 +203,8 @@ export type ChatMessage = {
   collaborationFollowUp?: boolean
   replaceActiveTask?: boolean
   moiGeneration?: string
+  permission?: PermissionSnapshot
+  executedPermissionMode?: PermissionMode
   continuationOfTaskId?: string
   interjection?: boolean
   interruptionDeferred?: boolean
@@ -816,6 +830,7 @@ export interface Conversation {
   titleOverride?: string
   model: string
   modelSelection?: ConversationModelSelection
+  permissionMode?: PermissionMode
   messages: ChatMessage[]
   snapshotMessageCount?: number
   messageCount?: number
@@ -1357,7 +1372,8 @@ export type DesktopApi = {
   branchFromMessage(conversationId: string, messageId: string): Promise<Conversation>
   resendMessage(conversationId: string, messageId: string, text: string): Promise<void>
   regenerateMessage(conversationId: string, messageId: string): Promise<void>
-  sendMessage(text: string, files?: FileAttachmentInput[], target?: ConversationTarget, mode?: SendMessageMode, revision?: number, referenceIds?: string[], draftAttempt?: string): Promise<SendMessageResult>
+  sendMessage(text: string, files?: FileAttachmentInput[], target?: ConversationTarget, mode?: SendMessageMode, revision?: number, referenceIds?: string[], draftAttempt?: string, permission?: PermissionSelection, preview?: SendMessagePreviewGuard): Promise<SendMessageResult>
+  updateConversationPermission(target: ConversationTarget, patch: ConversationPermissionPatch): Promise<void>
   updateConversationModel(target: ConversationTarget, patch: Partial<ConversationModelSelection>): Promise<void>
   updateQueuedMessage(conversationId: string, messageId: string, text: string): Promise<void>
   recallQueuedMessage(revision: number, conversationId: string, messageId: string): Promise<ComposerDraft>

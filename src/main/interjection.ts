@@ -1,16 +1,7 @@
-import type { ChatMessage, Conversation, LiveGuidanceStatus, SendMessageMode } from '@shared/types'
+import type { ChatMessage, Conversation, LiveGuidanceStatus } from '@shared/types'
 import type { AstraProcess } from './astra-process'
 
-export function interjectionIntent(text: string, mode: SendMessageMode): 'queue' | 'guide' | 'stop' | 'redirect' | 'replace' {
-  if (mode === 'queue') return 'queue'
-  if (mode === 'replace') return 'replace'
-  if (mode === 'redirect') return 'redirect'
-  const input = text.trim()
-  if (/^(?:请\s*)?(?:先\s*|立即\s*)?(?:停(?:下|下来|一下)?|停止(?:当前任务)?|别做了|取消当前任务)(?:吧)?[。！!\s]*$|^(?:please\s+)?(?:stop|stop now|cancel the current task)[.!\s]*$/iu.test(input)) return 'stop'
-  if (/^(?:请)?(?:立即)?(?:改为|改做|换成|切换到)|^(?:please\s+)?(?:switch to|change direction to)\s/iu.test(input)) return 'redirect'
-  if (/^(?:请)?(?:停止当前任务[，、。,:：]+|另开(?:一个)?任务[，、。,:：]+|(?:独立|新的?)任务[:：])\s*\S|^(?:please\s+)?(?:new task\s*:|stop and)\s+\S/iu.test(input)) return 'replace'
-  return 'guide'
-}
+export { interjectionIntent } from '@shared/send-preview'
 
 export function updateGuidance(message: ChatMessage, status: LiveGuidanceStatus, confirmedRetry = false): boolean {
   if (!message.guidance || message.guidance.status === 'applied' || message.guidance.status === 'returned') return false

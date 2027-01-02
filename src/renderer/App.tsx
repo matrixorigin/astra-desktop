@@ -63,8 +63,10 @@ import esES from 'antd/locale/es_ES'
 import { getUiLanguage, productText, setUiLanguage, uiLanguageOptions, type UiLanguage } from '@shared/ui-language'
 import { MAX_ATTACHMENT_TOTAL_BYTES, MAX_CONVERSATION_REFERENCES, MAX_FILE_ATTACHMENTS, MAX_PREVIEW_REFERENCES } from '@shared/constants'
 import { classifyFile, FILE_ACCEPT, formatFileSize, maxBytesForFile } from '@shared/files'
-import type { AuthInfo, AutomationState, ChatMessage, ComposerDraft, ComposerDraftPatch, ComposerPreviewReference, CodexDetection, CodexImportOptions, CodexImportProgress, Conversation, ConversationMetadataPatch, ConversationSearchResult, ConversationTarget, DesktopApi, DesktopSnapshot, DocumentPreview, ExternalCapabilities, FileAttachmentInput, InterjectionReceipt, McpTestResult, NotificationTarget, PermissionMode, SendMessageMode, SendShortcut, TaskCheckpoint, UpdateSnapshot, Workspace, WorkspaceMemory, WorkspaceMetadataPatch } from '@shared/types'
+import type { AuthInfo, AutomationState, ChatMessage, ComposerDraft, ComposerDraftPatch, ComposerPreviewReference, CodexDetection, CodexImportOptions, CodexImportProgress, Conversation, ConversationMetadataPatch, ConversationSearchResult, ConversationTarget, DesktopApi, DesktopSnapshot, DocumentPreview, ExternalCapabilities, FileAttachmentInput, InterjectionReceipt, McpTestResult, NotificationTarget, PermissionMode, PermissionSelection, SendAction, SendMessageMode, SendShortcut, TaskCheckpoint, UpdateSnapshot, Workspace, WorkspaceMemory, WorkspaceMetadataPatch } from '@shared/types'
 import { conversationTargetKey, VISIBLE_PERMISSION_MODES } from '@shared/types'
+import { resolvePermissionSnapshot } from '@shared/permissions'
+import { previewSendAction, sendActionNeedsConfirmation } from '@shared/send-preview'
 import { conversationModel, DEFAULT_ASTRA_MODEL, defaultSubagentModel } from '@shared/conversation-model'
 import { DEFAULT_APPEARANCE, normalizeAppearance, resolveThemeMode, type AppearancePreferences, type ResolvedThemeMode } from '@shared/appearance'
 import { normalizeCompletionSound } from '@shared/completion-sound'
@@ -158,6 +160,15 @@ const permissionDescriptions: Record<PermissionMode, string> = {
   get deny() { return ui("只对话，不允许工具") },
   get auto() { return ui("仅在检测到潜在风险时询问") },
   get bypass() { return ui("不再询问，可自由访问文件、终端和网络") },
+}
+
+const sendActionLabels: Record<SendAction, string> = {
+  get send() { return ui("发送消息") },
+  get guide() { return ui("补充到当前任务") },
+  get queue() { return ui("排队到下一轮") },
+  get stop() { return ui("停止当前轮次") },
+  get redirect() { return ui("停止当前轮次并改向") },
+  get replace() { return ui("停止当前任务并发送新任务") },
 }
 
 function conversationDisplayTitle(conversation?: Conversation | null): string {
@@ -995,8 +1006,10 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
   const [mentionMemories, setMentionMemories] = useState<{ key: string; items: WorkspaceMemory[] }>()
   const [mentionSearch, setMentionSearch] = useState<{ key: string; options: DraftReference[]; error?: true } | null>(null)
   const [interjectionFeedbacks, setInterjectionFeedbacks] = useState<Record<string, ComposerInterjectionFeedback>>({})
+  const [permissionSelections, setPermissionSelections] = useState<Record<string, PermissionSelection>>({})
   const [sendingScopes, setSendingScopes] = useState<Set<string>>(() => new Set())
   const submittingRef = useRef(new Set<string>())
+  const confirmingRef = useRef(new Set<string>())
   const recallingRef = useRef(new Set<string>())
   const [recallingDrafts, setRecallingDrafts] = useState<ReadonlySet<string>>(() => new Set())
   const [updateState, setUpdateState] = useState<UpdateSnapshot>()
@@ -1254,6 +1267,8 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
     conversationId: targetConversationId,
   }), [targetWorkspaceId, targetConversationId])
   const composerKey = conversationTargetKey(conversationTarget)
+  const composerKeyRef = useRef(composerKey)
+  composerKeyRef.current = composerKey
   const [voicePreview, setVoicePreview] = useState({ key: '', text: '' })
   const updateVoicePreview = useCallback((text: string) => setVoicePreview({ key: composerKey, text }), [composerKey])
   const { text: draft, files: pendingFiles, references: draftReferences, previewReferences: draftPreviewReferences } = drafts[composerKey] || EMPTY_COMPOSER
@@ -1280,6 +1295,50 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
     || Boolean(running && lastUserIndex >= 0))
     && !conversation?.messages.slice(lastUserIndex + 1).some((item) => item.role === 'assistant')
   const hasComposerInput = Boolean(draft.trim() || pendingFiles.length || draftReferences.length || draftPreviewReferences.length)
+  const composerText = [draft.trim(), previewReferencePrompt(draftPreviewReferences)].filter(Boolean).join('\n\n')
+  const composerHasAttachments = pendingFiles.length + previewReferenceFiles(draftPreviewReferences).length > 0
+  const composerSendAction = previewSendAction({
+    text: composerText,
+    mode: 'steer',
+    running,
+    canGuide: canGuideRunningTurn,
+    hasAttachments: composerHasAttachments,
+    hasReferences: draftReferences.length > 0,
+    reconnecting: Boolean(reconnecting),
+  })
+  const sendPreviewLabel = composerSendAction === 'queue' && composerHasAttachments
+    ? ui("带附件，下一轮发送")
+    : composerSendAction === 'queue' && draftReferences.length
+      ? ui("带引用，下一轮发送")
+      : composerSendAction === 'queue' && reconnecting
+        ? ui("重连中，下一轮发送")
+        : composerSendAction === 'queue' && !canGuideRunningTurn
+          ? ui("当前 CLI 不支持插话，下一轮发送")
+          : sendActionLabels[composerSendAction]
+  const permissionSelection = permissionSelections[composerKey]
+  const inheritedPermission = resolvePermissionSnapshot(
+    snapshot?.settings || { permissionMode: 'prompt' }, activeWorkspace, conversation,
+  )
+  const effectivePermission = resolvePermissionSnapshot(
+    snapshot?.settings || { permissionMode: 'prompt' }, activeWorkspace, conversation, permissionSelection,
+  )
+  const permissionSelectValue = permissionSelection
+    ? `${permissionSelection.scope}:${permissionSelection.mode}`
+    : conversation?.permissionMode ? `session:${conversation.permissionMode}` : 'inherit'
+  const permissionModes = [...new Set<PermissionMode>([...VISIBLE_PERMISSION_MODES, effectivePermission.mode])]
+  const permissionOptions = [
+    {
+      value: 'inherit',
+      label: `${permissionLabels[inheritedPermission.mode]} · ${inheritedPermission.source === 'workspace'
+        ? ui("继承工作区") : inheritedPermission.source === 'session' ? ui("继承会话") : ui("继承全局")}`,
+    },
+    ...permissionModes.flatMap((mode) => [
+      { value: `turn:${mode}`, label: `${permissionLabels[mode]} · ${ui("仅下一轮")}` },
+      { value: `session:${mode}`, label: `${permissionLabels[mode]} · ${ui("当前会话")}` },
+      { value: `workspace:${mode}`, label: `${permissionLabels[mode]} · ${ui("工作区默认")}` },
+    ]),
+    ...(activeWorkspace?.permissionMode ? [{ value: 'workspace:inherit', label: ui("清除工作区默认，恢复继承") }] : []),
+  ]
   const draftsReady = draftRevision !== undefined && draftRevision === snapshot?.authRevision
   composerDirty.current = sendingScopes.size > 0 || Boolean(queuedEditValue || messageEditValue)
   const persistDraft = useCallback((revision: number, key: string, patch: ComposerDraftPatch, full: ComposerDraft) => {
@@ -1562,6 +1621,8 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
     setDraftRevision(undefined)
     setDraftSaveError(false)
     setInterjectionFeedbacks({})
+    setPermissionSelections({})
+    confirmingRef.current.clear()
     setAstraImportOpen(false)
     setQueuedEditTarget(null)
     setQueuedEditValue('')
@@ -2693,17 +2754,79 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
     }
   }
 
-  async function submit(mode: SendMessageMode = 'steer') {
+  function changePermission(value: string) {
+    const clearLocal = () => setPermissionSelections((current) => {
+      const next = { ...current }
+      delete next[composerKey]
+      return next
+    })
+    if (value === 'inherit') {
+      clearLocal()
+      if (conversation?.permissionMode) {
+        void execute(() => window.astraDesktop.updateConversationPermission(conversationTarget, { scope: 'session' }))
+      }
+      return
+    }
+    const [scope, mode] = value.split(':') as ['turn' | 'session' | 'workspace', PermissionMode | undefined]
+    if (scope === 'turn' || (scope === 'session' && !conversation)) {
+      if (!mode) return
+      setPermissionSelections((current) => ({ ...current, [composerKey]: { scope, mode } }))
+      return
+    }
+    if (scope === 'session' && mode) {
+      clearLocal()
+      void execute(() => window.astraDesktop.updateConversationPermission(conversationTarget, { scope, mode }))
+      return
+    }
+    if (scope === 'workspace') {
+      clearLocal()
+      void execute(async () => {
+        if (conversation?.permissionMode) {
+          await window.astraDesktop.updateConversationPermission(conversationTarget, { scope: 'session' })
+        }
+        await window.astraDesktop.updateConversationPermission(conversationTarget, { scope, mode })
+      })
+    }
+  }
+
+  async function submit(mode: SendMessageMode = 'steer', confirmed = false) {
     if (updateHandoff.current || pendingConversationId || !draftsReady || recallingRef.current.has(composerKey)) return
     const draftText = draft.trim()
-    const text = [draftText, previewReferencePrompt(draftPreviewReferences)].filter(Boolean).join('\n\n')
-    if (conversationReadOnly || !hasComposerInput || submittingRef.current.has(composerKey) || checkpointBusy) return
+    const text = composerText
+    if (conversationReadOnly || !hasComposerInput || submittingRef.current.has(composerKey)
+      || confirmingRef.current.has(composerKey) || checkpointBusy) return
     if (draftWarnings[composerKey]?.length) {
       message.error(ui("请先移除无法恢复的附件。"))
       return
     }
     if (draftReferences.some((reference) => !conversations.some((item) => item.id === reference.conversationId && !item.snapshotReadError))) {
       message.error(ui("请先移除不可用的对话引用。"))
+      return
+    }
+    const action = previewSendAction({
+      text,
+      mode,
+      running,
+      canGuide: canGuideRunningTurn,
+      hasAttachments: pendingFiles.length + previewReferenceFiles(draftPreviewReferences).length > 0,
+      hasReferences: draftReferences.length > 0,
+      reconnecting: Boolean(reconnecting),
+    })
+    if (!confirmed && sendActionNeedsConfirmation(text, mode, action)) {
+      confirmingRef.current.add(composerKey)
+      const requestKey = composerKey
+      modal.confirm({
+        title: sendActionLabels[action],
+        content: ui("当前任务仍在运行。仅确认后会停止对应轮次；取消会保留正文、附件和引用。"),
+        okText: sendActionLabels[action],
+        okButtonProps: { danger: true },
+        cancelText: ui("取消"),
+        onOk: () => {
+          confirmingRef.current.delete(requestKey)
+          if (composerKeyRef.current === requestKey) void submit(mode, true)
+        },
+        onCancel: () => { confirmingRef.current.delete(requestKey) },
+      })
       return
     }
     const files = [...pendingFiles, ...previewReferenceFiles(draftPreviewReferences)]
@@ -2738,8 +2861,17 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
     try {
       await draftWrites.current
       const result = await window.astraDesktop.sendMessage(text, files, conversationTarget, mode, snapshot?.authRevision,
-        draftReferences.map((reference) => reference.conversationId), crypto.randomUUID())
+        draftReferences.map((reference) => reference.conversationId), crypto.randomUUID(), permissionSelection,
+        { conversationId: targetConversationId, action, confirmed })
       if (result.ok) {
+        if (permissionSelection) {
+          setPermissionSelections((current) => {
+            if (current[composerKey] !== permissionSelection) return current
+            const next = { ...current }
+            delete next[composerKey]
+            return next
+          })
+        }
         finishFeedback(result.receipt)
       } else {
         finishFeedback(undefined, true)
@@ -3678,6 +3810,10 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
                 event.target.value = ''
               }}
             />
+            <div className="composer-send-preview" role="status" aria-live="polite" data-send-action={composerSendAction}>
+              <span>{sendPreviewLabel}</span>
+              {sendActionNeedsConfirmation(composerText, 'steer', composerSendAction) && <span>{ui("确认后执行")}</span>}
+            </div>
             <div className="composer-toolbar">
               <div className="composer-tools">
                 {activeWorkspace && !pendingConversationId && <Tooltip title={ui("工作区任务模板")}>
@@ -3713,18 +3849,25 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
               </div>
               <div className="composer-controls">
                 {conversation?.delegatedWorkspace && <Tooltip title={ui("系统级写入限制适用于本地 Astra CLI 及其子进程")}><Tag>{ui("本地写入限制")}</Tag></Tooltip>}
-                <Tooltip title={ui("权限模式")}>
+                <Tooltip title={conversation?.delegatedWorkspace
+                  ? ui("委派工作区的硬限制优先")
+                  : `${permissionDescriptions[effectivePermission.mode]} · ${effectivePermission.source === 'turn'
+                    ? ui("仅下一轮") : effectivePermission.source === 'session' ? ui("当前会话")
+                      : effectivePermission.source === 'workspace' ? ui("继承工作区") : ui("继承全局")}`}>
                   <Select
                     size="small"
                     value={conversation?.delegatedWorkspace
                       ? conversation.delegatedWorkspace.mode === 'read-only' ? 'plan' : 'prompt'
-                      : snapshot.settings.permissionMode}
+                      : permissionSelectValue}
                     disabled={running || Boolean(conversation?.delegatedWorkspace)}
-                    options={(conversation?.delegatedWorkspace?.mode === 'read-only' ? ['plan'] as const : VISIBLE_PERMISSION_MODES)
-                      .map((mode) => ({ value: mode, label: permissionLabels[mode] }))}
-                    onChange={(permissionMode: PermissionMode) => void execute(() => window.astraDesktop.updateSettings({ permissionMode }))}
-                    aria-label={ui("权限模式")}
+                    options={conversation?.delegatedWorkspace
+                      ? [{ value: conversation.delegatedWorkspace.mode === 'read-only' ? 'plan' : 'prompt',
+                        label: permissionLabels[conversation.delegatedWorkspace.mode === 'read-only' ? 'plan' : 'prompt'] }]
+                      : permissionOptions}
+                    onChange={changePermission}
+                    aria-label={ui("权限模式与范围")}
                     className="permission-select"
+                    popupMatchSelectWidth={280}
                   />
                 </Tooltip>
                 <Select
@@ -3749,11 +3892,12 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
                     trigger={['click']}
                     menu={{
                       items: [
+                        { key: 'guide', label: ui("普通补充，不停止当前任务") },
                         { key: 'queue', label: ui("排队发送") },
                         { key: 'redirect', label: ui("停止当前轮次并改向") },
                         { key: 'replace', label: ui("停止当前任务并发送新任务") },
                       ],
-                      onClick: ({ key }) => void submit(key === 'redirect' || key === 'replace' ? key : 'queue'),
+                      onClick: ({ key }) => void submit(key === 'guide' || key === 'redirect' || key === 'replace' ? key : 'queue'),
                     }}
                   >
                     <Button
@@ -3765,11 +3909,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
                     />
                   </Dropdown>
                 )}
-                <Tooltip title={running
-                  ? canGuideRunningTurn && !pendingFiles.length && !draftReferences.length && !draftPreviewReferences.length
-                    ? ui("文字补充和提问会进入当前任务")
-                    : ui("补充消息将排队，明确指令可停止或改向")
-                  : ui("发送消息")}>
+                <Tooltip title={sendPreviewLabel}>
                   <Button type="primary" icon={<ArrowUpOutlined />} loading={sending} disabled={conversationReadOnly || !draftsReady || Boolean(pendingConversationId) || checkpointBusy || !hasComposerInput} onClick={() => void submit()} aria-label={ui("发送消息")} aria-keyshortcuts={commandEnterSends ? "Meta+Enter" : "Enter"} title={commandEnterSends ? ui("⌘Enter 发送") : ui("Enter 发送")} className={running ? 'composer-send is-interjection' : 'composer-send'} />
                 </Tooltip>
               </div>

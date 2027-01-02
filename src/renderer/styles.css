@@ -669,6 +669,11 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--color-ac
 .composer-context span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-controls { min-width: 0; display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .composer-controls .ant-select { flex: 0 0 auto; }
+.composer-send-preview { min-height: 22px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; color: var(--color-muted); font-size: 11px; }
+.composer-send-preview > span:last-child:not(:first-child) { color: var(--color-accent); font-size: 10px; }
+.composer-send-preview[data-send-action="redirect"],
+.composer-send-preview[data-send-action="replace"],
+.composer-send-preview[data-send-action="stop"] { color: var(--color-danger); }
 .composer-disclaimer { margin-top: 8px; color: var(--color-faint); font-size: 10px; text-align: center; }
 
 /* The drawer overlays the native window's draggable main header. */

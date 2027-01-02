@@ -1,0 +1,32 @@
+{
+  "issues": [
+    361,
+    367
+  ],
+  "environment": {
+    "appVersion": "0.1.33",
+    "buildCommit": "bdc77357b",
+    "cliVersion": "0.2.15-notifications-test",
+    "cli": "tests/fixtures/fake-notifications-astra.mjs (synthetic JSON-RPC fixture)",
+    "runtime": "Electron with isolated user-data and local-state directories",
+    "evidence": "Synthetic account, workspace, prompts, and attachment; no personal data"
+  },
+  "checks": [
+    "A session auto and workspace plan did not change the global prompt default or B session override",
+    "Real fake-CLI turn/start arguments: A=auto, B=workspace plan, global=prompt",
+    "Queued plan snapshot stayed plan after the session default expanded to bypass; the already-running turn stayed auto",
+    "Attachment preview updated both ways; canceling redirect confirmation preserved text and attachment",
+    "Explicit ordinary supplement for redirect-like wording emitted one turn/guide and no turn/interrupt"
+  ],
+  "screenshots": [
+    "permission-send-preview-1440.png",
+    "send-redirect-confirm-1440.png",
+    "permission-send-preview-390.png"
+  ],
+  "notCovered": [
+    "Real provider CLI and packaged production build",
+    "Application restart persistence and cross-account UI switching",
+    "Scheduled/delegated/recovery end-to-end permission runs",
+    "Stale-turn IPC race injection and configured shortcut matrix"
+  ]
+}
