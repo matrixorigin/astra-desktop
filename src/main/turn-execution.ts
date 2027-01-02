@@ -29,6 +29,7 @@ export interface TurnExecutionContext {
   reasoningEffort?: string
   scheduledTaskId?: string
   scheduledRunId?: string
+  recoveryAttemptOf?: string
 }
 
 export async function respondToApproval(

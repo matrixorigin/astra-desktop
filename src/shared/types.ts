@@ -177,6 +177,80 @@ export interface MessageBookmark {
   unavailable?: boolean
 }
 
+export type TurnRecoveryState = 'unknown' | 'running' | 'paused' | 'completed' | 'failed' | 'interrupted' | 'stopped' | 'stop_unconfirmed'
+export type TurnRecoveryCause = 'connection' | 'timeout' | 'authentication' | 'workspace' | 'permission' | 'model' | 'context' | 'command' | 'user_stop' | 'technical' | 'unknown'
+
+export interface TurnRecoveryProgress {
+  id: string
+  label: string
+  at: string
+}
+
+export interface TurnRecoveryDiagnostic {
+  stage: 'prepare' | 'admission' | 'execution' | 'reconnect' | 'observation' | 'continuation'
+  code?: string
+  message: string
+}
+
+export interface TurnRecoveryBudget {
+  startedAt: string
+  deadlineAt: string
+  attempts: number
+  nextCheckAt?: string
+  exhaustedAt?: string
+}
+
+/** Minimal durable metadata for one ordinary assistant turn. No prompt or tool arguments are stored here. */
+export interface TurnRecoveryRecord {
+  schemaVersion: 1
+  revision: number
+  actionId: string
+  conversationId: string
+  messageId: string
+  userMessageId: string
+  workspaceId: string
+  owner?: string
+  generation?: string
+  threadId: string
+  turnId?: string
+  runId?: string
+  model: string
+  permissionMode: PermissionMode
+  observation: 'session-show'
+  phase: 'prepared' | 'sent' | 'admitted' | 'run_bound' | 'settled'
+  state: TurnRecoveryState
+  cause: TurnRecoveryCause
+  terminalConfirmed: boolean
+  createdAt: string
+  updatedAt: string
+  disconnectedAt?: string
+  lastCheckedAt?: string
+  lastConfirmed?: TurnRecoveryProgress
+  unconfirmedOperations: TurnRecoveryProgress[]
+  diagnostic?: TurnRecoveryDiagnostic
+  trackingStopped?: boolean
+  automatic?: TurnRecoveryBudget
+  recoveryAttemptOf?: string
+  resultNotificationAt?: string
+}
+
+export type TurnRecoveryStepEvidence = {
+  id: string
+  label: string
+  result: 'confirmed_success' | 'confirmed_not_executed' | 'failed' | 'unknown'
+  scope: 'none' | 'read_only' | 'write_or_unknown'
+}
+
+export interface TurnRecoveryPreview {
+  previewId: string
+  fingerprint: string
+  sourceActionId: string
+  canContinue: boolean
+  permissionMode: 'deny' | 'plan'
+  blockers: string[]
+  steps: TurnRecoveryStepEvidence[]
+}
+
 export type ChatMessage = {
   id: string
   role: MessageRole
@@ -202,6 +276,7 @@ export type ChatMessage = {
   conversationReferences?: ConversationReference[]
   workspaceDigestSources?: WorkspaceDigestSource[]
   attachments?: FileAttachment[]
+  recovery?: TurnRecoveryRecord
 }
 
 export type TokenUsage = {
@@ -1244,6 +1319,7 @@ export interface DesktopSnapshot {
     notificationDoNotDisturb?: boolean
     completionSound?: CompletionSound
     nextMessageSuggestions?: boolean
+    automaticTurnRecovery?: boolean
     sendShortcut?: SendShortcut
     moiDeployment?: string
   }
@@ -1353,6 +1429,10 @@ export type DesktopApi = {
   createTaskCheckpoint(conversationId: string, label?: string): Promise<TaskCheckpoint>
   repairTaskCheckpoints(conversationId: string): Promise<TaskCheckpointRepairResult>
   resumeTaskCheckpoint(conversationId: string, checkpointId: string, options?: TaskCheckpointResumeOptions): Promise<Conversation>
+  checkTurnRecovery(conversationId: string, messageId: string): Promise<TurnRecoveryRecord>
+  stopTurnRecoveryTracking(conversationId: string, messageId: string): Promise<TurnRecoveryRecord>
+  previewTurnRecovery(conversationId: string, messageId: string): Promise<TurnRecoveryPreview>
+  continueTurnRecovery(conversationId: string, messageId: string, previewId: string): Promise<Conversation>
   branchFromTaskCheckpoint(conversationId: string, checkpointId: string): Promise<Conversation>
   branchFromMessage(conversationId: string, messageId: string): Promise<Conversation>
   resendMessage(conversationId: string, messageId: string, text: string): Promise<void>
