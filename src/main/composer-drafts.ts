@@ -41,7 +41,7 @@ export class ComposerDraftStore {
       CREATE TABLE IF NOT EXISTS drafts (
         owner TEXT NOT NULL, target TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
         files TEXT NOT NULL DEFAULT '[]', refs TEXT NOT NULL DEFAULT '[]',
-        preview_refs TEXT NOT NULL DEFAULT '[]', attempt TEXT,
+        preview_refs TEXT NOT NULL DEFAULT '[]', artifact_parent TEXT NOT NULL DEFAULT '', attempt TEXT,
         PRIMARY KEY (owner, target)
       );
       CREATE TABLE IF NOT EXISTS recalled_queue (
@@ -53,13 +53,19 @@ export class ComposerDraftStore {
     if (!columns.some((column) => column.name === 'preview_refs')) {
       this.database.exec("ALTER TABLE drafts ADD COLUMN preview_refs TEXT NOT NULL DEFAULT '[]'")
     }
+    if (!columns.some((column) => column.name === 'artifact_parent')) {
+      this.database.exec("ALTER TABLE drafts ADD COLUMN artifact_parent TEXT NOT NULL DEFAULT ''")
+    }
   }
 
   list(owner: string) {
-    const rows = this.database.prepare('SELECT target, text, files, refs, preview_refs, attempt FROM drafts WHERE owner=?').all(owner) as unknown as
-      Array<{ target: string; text: string; files: string; refs: string; preview_refs: string; attempt: string | null }>
+    const rows = this.database.prepare('SELECT target, text, files, refs, preview_refs, artifact_parent, attempt FROM drafts WHERE owner=?').all(owner) as unknown as
+      Array<{ target: string; text: string; files: string; refs: string; preview_refs: string; artifact_parent: string; attempt: string | null }>
     return rows.map((row) => {
-      const draft: ComposerDraft = { ...empty, text: row.text, references: JSON.parse(row.refs) }
+      const draft: ComposerDraft = {
+        ...empty, text: row.text, references: JSON.parse(row.refs),
+        ...(row.artifact_parent ? { artifactParentVersionId: row.artifact_parent } : {}),
+      }
       const unavailableFiles: string[] = []
       for (const file of JSON.parse(row.files)) {
         try {
@@ -96,15 +102,20 @@ export class ComposerDraftStore {
       throw new Error('草稿数据无效。')
     }
     if (patch.previewReferences !== undefined) parsePreviewReferences(patch.previewReferences)
+    if (patch.artifactParentVersionId !== undefined && patch.artifactParentVersionId !== null
+      && (typeof patch.artifactParentVersionId !== 'string' || !patch.artifactParentVersionId || patch.artifactParentVersionId.length > 256)) {
+      throw new Error('草稿数据无效。')
+    }
     const previewReferences = patch.previewReferences === undefined ? null : JSON.stringify(patch.previewReferences)
+    const artifactParent = patch.artifactParentVersionId === undefined ? null : (patch.artifactParentVersionId ?? '')
     this.database.prepare(`
-      INSERT INTO drafts(owner,target,text,files,refs,preview_refs) VALUES(?,?,coalesce(?,''),coalesce(?,'[]'),coalesce(?,'[]'),coalesce(?,'[]'))
-      ON CONFLICT(owner,target) DO UPDATE SET text=coalesce(?,text), files=coalesce(?,files), refs=coalesce(?,refs), preview_refs=coalesce(?,preview_refs), attempt=NULL
+      INSERT INTO drafts(owner,target,text,files,refs,preview_refs,artifact_parent) VALUES(?,?,coalesce(?,''),coalesce(?,'[]'),coalesce(?,'[]'),coalesce(?,'[]'),coalesce(?,''))
+      ON CONFLICT(owner,target) DO UPDATE SET text=coalesce(?,text), files=coalesce(?,files), refs=coalesce(?,refs), preview_refs=coalesce(?,preview_refs), artifact_parent=coalesce(?,artifact_parent), attempt=NULL
     `).run(owner, target, patch.text ?? null, patch.files === undefined ? null : JSON.stringify(patch.files),
-      patch.references === undefined ? null : JSON.stringify(patch.references), previewReferences,
+      patch.references === undefined ? null : JSON.stringify(patch.references), previewReferences, artifactParent,
       patch.text ?? null, patch.files === undefined ? null : JSON.stringify(patch.files),
-      patch.references === undefined ? null : JSON.stringify(patch.references), previewReferences)
-    this.database.prepare("DELETE FROM drafts WHERE owner=? AND target=? AND text='' AND files='[]' AND refs='[]' AND preview_refs='[]'").run(owner, target)
+      patch.references === undefined ? null : JSON.stringify(patch.references), previewReferences, artifactParent)
+    this.database.prepare("DELETE FROM drafts WHERE owner=? AND target=? AND text='' AND files='[]' AND refs='[]' AND preview_refs='[]' AND artifact_parent=''").run(owner, target)
   }
 
   recall(owner: string, target: string, message: string, draft: ComposerDraft) {

@@ -77,6 +77,8 @@ import { ContextDrawer } from './ContextDrawer'
 import { WorkspaceTaskTemplates } from './WorkspaceTaskTemplates'
 import { ConversationArtifacts } from './ConversationArtifacts'
 import { ArtifactSearchPreview } from './ArtifactSearchPreview'
+import { ArtifactLibrary } from './ArtifactLibrary'
+import type { ArtifactContinuation } from '@shared/artifact-library'
 import type { ConversationArtifactResult } from '@shared/types'
 import { CapabilityCenter } from './CapabilityCenter'
 import { DocumentPanel } from './DocumentPanel'
@@ -1076,6 +1078,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
   const [taskTemplateTarget, setTaskTemplateTarget] = useState<string | null>(null)
   const [exportSelection, setExportSelection] = useState<{ revision: number; id: string }>()
   const [artifactConversationId, setArtifactConversationId] = useState<string | null>(null)
+  const [artifactLibraryOpen, setArtifactLibraryOpen] = useState(false)
   const [compacting, setCompacting] = useState(false)
   const [approvalBusy, setApprovalBusy] = useState(false)
   const [showJumpToLatest, setShowJumpToLatest] = useState(false)
@@ -1256,7 +1259,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
   const composerKey = conversationTargetKey(conversationTarget)
   const [voicePreview, setVoicePreview] = useState({ key: '', text: '' })
   const updateVoicePreview = useCallback((text: string) => setVoicePreview({ key: composerKey, text }), [composerKey])
-  const { text: draft, files: pendingFiles, references: draftReferences, previewReferences: draftPreviewReferences } = drafts[composerKey] || EMPTY_COMPOSER
+  const { text: draft, files: pendingFiles, references: draftReferences, previewReferences: draftPreviewReferences, artifactParentVersionId } = drafts[composerKey] || EMPTY_COMPOSER
   const sending = sendingScopes.has(composerKey)
   const interjectionFeedback = interjectionFeedbacks[composerKey]
   const receiptMessageId = interjectionFeedback?.receipt && 'messageId' in interjectionFeedback.receipt
@@ -1279,7 +1282,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
   const waitingForFirstResponse = (Boolean(submittingFirstId) || (sending && !firstMessage)
     || Boolean(running && lastUserIndex >= 0))
     && !conversation?.messages.slice(lastUserIndex + 1).some((item) => item.role === 'assistant')
-  const hasComposerInput = Boolean(draft.trim() || pendingFiles.length || draftReferences.length || draftPreviewReferences.length)
+  const hasComposerInput = Boolean(draft.trim() || pendingFiles.length || draftReferences.length || draftPreviewReferences.length || artifactParentVersionId)
   const draftsReady = draftRevision !== undefined && draftRevision === snapshot?.authRevision
   composerDirty.current = sendingScopes.size > 0 || Boolean(queuedEditValue || messageEditValue)
   const persistDraft = useCallback((revision: number, key: string, patch: ComposerDraftPatch, full: ComposerDraft) => {
@@ -1302,7 +1305,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
     const previous = draftValues.current[key] || EMPTY_COMPOSER
     const next = update(previous)
     const all = { ...draftValues.current }
-    if (next.text || next.files.length || next.references.length || next.previewReferences.length) all[key] = next
+    if (next.text || next.files.length || next.references.length || next.previewReferences.length || next.artifactParentVersionId) all[key] = next
     else delete all[key]
     draftValues.current = all
     setDrafts(all)
@@ -1312,6 +1315,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
       if (previous.files !== next.files) patch.files = next.files
       if (previous.references !== next.references) patch.references = next.references
       if (previous.previewReferences !== next.previewReferences) patch.previewReferences = next.previewReferences
+      if (previous.artifactParentVersionId !== next.artifactParentVersionId) patch.artifactParentVersionId = next.artifactParentVersionId ?? null
       if (Object.keys(patch).length > 0) void persistDraft(draftRevision, key, patch, next)
     }
   }, [composerKey, draftRevision, draftsReady, persistDraft])
@@ -1351,7 +1355,11 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
   }, [composerKey, conversationReadOnly, draftRevision, draftsReady, message, pendingConversationId, updateDraft])
   const draftQuoteSources = useMemo(() => replyQuoteSources(draft), [draft])
   const setPendingFiles = useCallback((value: FileAttachmentInput[] | ((current: FileAttachmentInput[]) => FileAttachmentInput[])) => {
-    updateDraft((current) => ({ ...current, files: typeof value === 'function' ? value(current.files) : value }))
+    updateDraft((current) => ({
+      ...current,
+      files: typeof value === 'function' ? value(current.files) : value,
+      artifactParentVersionId: undefined,
+    }))
   }, [updateDraft])
   const saveImageAnnotation = useCallback((annotated: FileAttachmentInput) => {
     const target = imageAnnotationTarget
@@ -1360,9 +1368,27 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
       if (current.files[target.index] !== target.file) return current
       const files = [...current.files]
       files[target.index] = annotated
-      return { ...current, files }
+      return { ...current, files, artifactParentVersionId: undefined }
     }, target.key)
   }, [imageAnnotationTarget, updateDraft])
+  const continueFromArtifact = useCallback((continuation: ArtifactContinuation) => {
+    if (!draftsReady || pendingConversationId || conversationReadOnly) {
+      message.error(ui("当前会话不能续做，请选择一个可编辑的会话。"))
+      return
+    }
+    const current = draftValues.current[composerKey] || EMPTY_COMPOSER
+    // Selecting another parent never discards the previous file; it remains an ordinary attachment.
+    const files = [...current.files.filter((file) => file.dataUrl !== continuation.file.dataUrl), continuation.file]
+    if (files.length + previewReferenceFiles(current.previewReferences).length > MAX_FILE_ATTACHMENTS
+      || totalAttachmentBytes([...files, ...previewReferenceFiles(current.previewReferences)]) > MAX_ATTACHMENT_TOTAL_BYTES) {
+      message.error(ui("当前草稿的附件数量或总大小已满，请先移除部分附件。"))
+      return
+    }
+    updateDraft(() => ({ ...current, files, artifactParentVersionId: continuation.parentVersionId }))
+    setArtifactLibraryOpen(false)
+    setView('chat')
+    requestAnimationFrame(() => inputRef.current?.focus({ cursor: 'end' }))
+  }, [composerKey, conversationReadOnly, draftsReady, message, pendingConversationId, updateDraft])
   const defaultModelSelection = snapshot ? conversationModel(null, snapshot.settings, snapshot.models) : undefined
   const modelSelection = snapshot ? conversationModel(conversation, snapshot.settings, snapshot.models) : undefined
   const runningModel = running ? [...(conversation?.messages || [])].reverse().find((item) => item.role === 'assistant' && item.status === 'streaming')?.model : undefined
@@ -1574,6 +1600,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
     setTaskTemplateTarget(null)
     setTaskInboxOpen(false)
     setArtifactConversationId(null)
+    setArtifactLibraryOpen(false)
     setRenameTarget(null)
     setGroupTarget(null)
     setNotificationTarget(null)
@@ -2723,6 +2750,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
         text: [draftText, current.text].filter(Boolean).join('\n'),
         files: [...pendingFiles, ...current.files].slice(0, MAX_FILE_ATTACHMENTS),
         previewReferences: mergePreviewReferences(previewReferences, current.previewReferences),
+        artifactParentVersionId: current.artifactParentVersionId ?? artifactParentVersionId,
         references: [...new Map([...draftReferences, ...current.references].map((reference) => [reference.conversationId, reference])).values()]
           .slice(0, MAX_CONVERSATION_REFERENCES),
       }), composerKey, false)
@@ -2738,7 +2766,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
     try {
       await draftWrites.current
       const result = await window.astraDesktop.sendMessage(text, files, conversationTarget, mode, snapshot?.authRevision,
-        draftReferences.map((reference) => reference.conversationId), crypto.randomUUID())
+        draftReferences.map((reference) => reference.conversationId), crypto.randomUUID(), artifactParentVersionId)
       if (result.ok) {
         finishFeedback(result.receipt)
       } else {
@@ -2756,6 +2784,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
                 references: [...new Map([...restored.references, ...destination.references].map((item) => [item.conversationId, item])).values()]
                   .slice(0, MAX_CONVERSATION_REFERENCES),
                 previewReferences: mergePreviewReferences(restored.previewReferences, destination.previewReferences),
+                artifactParentVersionId: restored.artifactParentVersionId ?? destination.artifactParentVersionId,
               }
               updateDraft(() => retained, targetKey, false)
               updateDraft(() => EMPTY_COMPOSER, composerKey, false)
@@ -3189,6 +3218,12 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
                 </span>
               </Button>
             </Tooltip>
+            {activeWorkspace && !pendingConversationId && (
+              <Tooltip title={ui("工作区成果")}>
+                <Button type="text" icon={<FolderOpenOutlined />} aria-label={ui("工作区成果")}
+                  onClick={() => { setArtifactLibraryOpen(true); setArtifactConversationId(null) }} />
+              </Tooltip>
+            )}
             {conversation && !pendingConversationId && (
               <Tooltip title={ui("会话成果")}>
                 <Button type="text" icon={<InboxOutlined />} aria-label={ui("会话成果")}
@@ -3439,6 +3474,15 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
                 }}>{ui("移除")}</Button>
               </div>
             ))}
+            {artifactParentVersionId && (
+              <div className="composer-reference-tags" aria-label={ui("成果续做")}>
+                <Tag className="composer-reference-tag" data-artifact-parent-version-id={artifactParentVersionId}
+                  closable={{ 'aria-label': ui("取消成果续做关联") }}
+                  onClose={() => updateDraft((current) => ({ ...current, artifactParentVersionId: undefined }))}>
+                  <LinkOutlined /> {ui("基于所选成果版本继续")}
+                </Tag>
+              </div>
+            )}
             {pendingFiles.length > 0 && (
               <div className="attachment-preview" aria-label={ui("待发送文件")}>
                 {pendingFiles.map((file, index) => {
@@ -3807,6 +3851,19 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
               setArtifactConversationId(null)
               requireMessageForNavigation(id)
             }}
+          />
+        )}
+        {view === 'chat' && activeWorkspace && artifactLibraryOpen && !pendingConversationId && (
+          <ArtifactLibrary
+            key={`${snapshot.authRevision}:${activeWorkspace.id}`}
+            revision={snapshot.authRevision}
+            workspaceId={activeWorkspace.id}
+            onClose={() => setArtifactLibraryOpen(false)}
+            onReveal={(conversationId, messageId) => {
+              setArtifactLibraryOpen(false)
+              openSearchHit(conversationId, messageId)
+            }}
+            onContinue={continueFromArtifact}
           />
         )}
         {view === 'chat' && documentConversationId === conversationId && (displayedDocumentPreview || documentLoading || documentError) && (

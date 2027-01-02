@@ -2,7 +2,7 @@ import { isUiLanguage, setUiLanguage, ui } from '@shared/ui-language'
 import { MAX_CONVERSATION_REFERENCES, MAX_FILE_ATTACHMENTS } from '@shared/constants'
 import { isPreviewableRemoteDocument } from '@shared/files'
 import { shouldNotifyTurnResult } from '@shared/notifications'
-import { app, BrowserWindow, clipboard, dialog, powerMonitor, protocol, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, powerMonitor, protocol, shell } from 'electron'
 import electronUpdater from 'electron-updater'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -79,6 +79,7 @@ import { attachmentRoot, isAttachmentPath, publishFileAttachment, registerAttach
 import { generatedArtifactKey, generatedArtifactPaths } from './generated-artifacts'
 import { attachmentProtocolUrl, withFilePrompt } from './file-policy'
 import { findConversationArtifacts } from './conversation-artifact-search'
+import { ArtifactLibraryStore } from './artifact-library'
 import type { ComposerDraft, ConversationArtifactResult } from '@shared/types'
 import { fileAccessSnapshot, inspectDocumentsAccess, openFilesAndFoldersSettings } from './file-access'
 import { applyWorkspacePolicy, DESKTOP_WORKSPACES, isAllowedWorkspacePath, workspaceDefinition } from './workspace-policy'
@@ -154,6 +155,8 @@ const userDataPath = desktopUserDataPath(app.getPath('appData'), app.getPath('us
 mkdirSync(userDataPath, { recursive: true, mode: 0o700 })
 app.setPath('userData', userDataPath)
 const store = new DesktopStore()
+const artifactLibrary = new ArtifactLibraryStore(path.join(app.getPath('userData'), 'artifact-library-v1'))
+const preparedArtifactDrags = new Map<string, { path: string; name: string; revision: number; expiresAt: number }>()
 let memoryStore: WorkspaceMemoryStore | null = null
 let conversationSearchInitialized = false
 let capabilityEvents: CapabilityEventStore | null = null
@@ -3712,6 +3715,7 @@ async function sendMessage(
   revision = authRevision,
   referenceIds: string[] = [],
   draftAttempt?: string,
+  artifactParentVersionId?: string,
 ): Promise<SendMessageResult> {
   let recorded = false
   let draftTarget: ConversationTarget | undefined
@@ -3741,6 +3745,10 @@ async function sendMessage(
     if (!conversation || conversation.resumeUnavailable) {
       conversation = await createConversation(target, revision)
       if (!target.conversationId) draftTarget = { workspaceId: conversation.workspaceId, conversationId: conversation.id }
+    }
+    if (artifactParentVersionId !== undefined && !artifactParentVersionId) throw new Error('父成果版本无效。')
+    if (artifactParentVersionId) {
+      await artifactLibrary.validateContinuation(moiOwner(observed.session) ?? 'local', conversation.workspaceId, artifactParentVersionId, files)
     }
     const attachments = await saveFileAttachments(files)
     await requireRuntimeAuth(revision)
@@ -3779,6 +3787,7 @@ async function sendMessage(
       moiGeneration: observed.session?.generation,
       ...(!live && active && textOnlyFollowUp ? { queuedFollowUpToTurnId: active.turnId } : {}),
       ...(attachments.length ? { attachments } : {}),
+      ...(artifactParentVersionId ? { artifactContinuation: { parentVersionId: artifactParentVersionId, targetConversationId: conversation.id } } : {}),
       ...(references.length ? { conversationReferences: references } : {}),
       ...(interjection ? { interjection, replaceActiveTask: intent === 'replace' } : {}),
     }
@@ -3895,11 +3904,17 @@ async function recallQueuedMessage(revision: number, conversationId: string, mes
   const references = [...new Map([...(saved?.draft.references ?? []), ...(message.conversationReferences ?? [])]
     .map(({ conversationId, title, workspaceName }) => [conversationId, { conversationId, title, workspaceName }])).values()]
   const previewReferences = saved?.draft.previewReferences ?? []
+  const savedParent = saved?.draft.artifactParentVersionId
+  const messageParent = message.artifactContinuation?.parentVersionId
+  if (savedParent && messageParent && savedParent !== messageParent) {
+    throw new Error(ui("当前草稿和排队消息关联了不同的成果版本，请先处理其中一个。"))
+  }
   const draft = {
     text: [saved?.draft.text, message.text].filter(Boolean).join('\n\n'),
     files: [...(saved?.draft.files ?? []), ...files],
     references,
     previewReferences,
+    ...((savedParent ?? messageParent) ? { artifactParentVersionId: savedParent ?? messageParent } : {}),
   }
   const attachmentCount = draft.files.length + previewReferences.filter((reference) => reference.kind === 'image').length
   if (attachmentCount > MAX_FILE_ATTACHMENTS || draft.references.length > MAX_CONVERSATION_REFERENCES) {
@@ -5085,6 +5100,80 @@ function desktopCommands(): DesktopCommands {
     deleteWorkspaceMemory: async (id) => workspaceMemories().deleteMemory(id),
     clearWorkspaceMemories: async (workspaceId) => workspaceMemories().clearMemories(workspaceId),
     searchConversations,
+    listArtifactSeries: async (revision, workspaceId) => {
+      const owner = await syncHistoricalArtifacts(revision, workspaceId)
+      return artifactLibrary.list(owner, workspaceId)
+    },
+    updateArtifactSeries: async (revision, workspaceId, seriesId, patch) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      await artifactLibrary.updateSeries(owner, workspaceId, seriesId, patch)
+      artifactWorkspace(revision, workspaceId)
+    },
+    mergeArtifactSeries: async (revision, workspaceId, targetSeriesId, sourceSeriesId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      await artifactLibrary.merge(owner, workspaceId, targetSeriesId, sourceSeriesId)
+      artifactWorkspace(revision, workspaceId)
+    },
+    splitArtifactSeries: async (revision, workspaceId, versionId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      const result = await artifactLibrary.split(owner, workspaceId, versionId)
+      artifactWorkspace(revision, workspaceId)
+      return result
+    },
+    previewArtifactVersion: async (revision, workspaceId, versionId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      const result = await artifactLibrary.preview(owner, workspaceId, versionId)
+      artifactWorkspace(revision, workspaceId)
+      return result
+    },
+    openArtifactVersion: async (revision, workspaceId, versionId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      const { path: filePath } = await artifactLibrary.verifiedFile(owner, workspaceId, versionId)
+      artifactWorkspace(revision, workspaceId)
+      const failure = await shell.openPath(filePath)
+      if (failure) throw new Error(failure)
+    },
+    revealArtifactVersion: async (revision, workspaceId, versionId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      const { path: filePath } = await artifactLibrary.verifiedFile(owner, workspaceId, versionId)
+      artifactWorkspace(revision, workspaceId)
+      shell.showItemInFolder(filePath)
+    },
+    saveArtifactVersionAs: async (revision, workspaceId, versionId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      const { version } = await artifactLibrary.verifiedFile(owner, workspaceId, versionId)
+      const result = await dialog.showSaveDialog(window!, {
+        title: '另存成果版本',
+        buttonLabel: '保存',
+        defaultPath: path.join(app.getPath('downloads'), documentDownloadName(version.name)),
+      })
+      if (result.canceled || !result.filePath) return null
+      artifactWorkspace(revision, workspaceId)
+      const verified = await artifactLibrary.verifiedFile(owner, workspaceId, versionId)
+      artifactWorkspace(revision, workspaceId)
+      await writeFile(result.filePath, verified.contents)
+      return result.filePath
+    },
+    diffArtifactVersions: async (revision, workspaceId, leftVersionId, rightVersionId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      const result = await artifactLibrary.diff(owner, workspaceId, leftVersionId, rightVersionId)
+      artifactWorkspace(revision, workspaceId)
+      return result
+    },
+    prepareArtifactContinuation: async (revision, workspaceId, versionId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      const result = await artifactLibrary.prepareContinuation(owner, workspaceId, versionId)
+      artifactWorkspace(revision, workspaceId)
+      return result
+    },
+    prepareArtifactVersionDrag: async (revision, workspaceId, versionId) => {
+      const owner = artifactWorkspace(revision, workspaceId)
+      const { path: filePath, version } = await artifactLibrary.verifiedFile(owner, workspaceId, versionId)
+      artifactWorkspace(revision, workspaceId)
+      const token = crypto.randomUUID()
+      preparedArtifactDrags.set(token, { path: filePath, name: version.name, revision, expiresAt: Date.now() + 30_000 })
+      return { token, name: version.name }
+    },
     searchConversationArtifacts: async (revision, query) => {
       checkArtifactSearchAccount(revision)
       await conversationPersistence.hydrate()
@@ -5447,6 +5536,55 @@ async function createWorkspace(name: string): Promise<Workspace> {
   return workspace
 }
 
+function artifactWorkspace(revision: number, workspaceId: string): string {
+  const owner = composerDraftOwner(revision)
+  if (!store.getCurrent().workspaces.some((workspace) => workspace.id === workspaceId)) throw new Error('工作区不存在。')
+  return owner
+}
+
+function continuedArtifactParent(conversation: Conversation, beforeMessageId?: string): string | undefined {
+  const end = beforeMessageId ? conversation.messages.findIndex((message) => message.id === beforeMessageId) : conversation.messages.length
+  for (let index = (end < 0 ? conversation.messages.length : end) - 1; index >= 0; index -= 1) {
+    const message = conversation.messages[index]
+    if (message.role !== 'user') continue
+    const continuation = message.artifactContinuation
+    return continuation?.targetConversationId === conversation.id ? continuation.parentVersionId : undefined
+  }
+  return undefined
+}
+
+async function capturePublishedArtifact(conversation: Conversation, message: ChatMessage, attachment: FileAttachment): Promise<void> {
+  if (!visibleConversation(conversation)) throw new Error('成果所属会话不在当前账号中。')
+  await artifactLibrary.capturePublished({
+    owner: conversation.moiOwner ?? 'local',
+    workspaceId: conversation.workspaceId,
+    source: { conversationId: conversation.id, messageId: message.id, attachmentId: attachment.id, conversationTitle: conversation.title },
+    attachment,
+    createdAt: message.createdAt,
+    parentVersionId: continuedArtifactParent(conversation, message.id),
+  })
+}
+
+async function syncHistoricalArtifacts(revision: number, workspaceId: string): Promise<string> {
+  const owner = artifactWorkspace(revision, workspaceId)
+  await conversationPersistence.hydrate()
+  artifactWorkspace(revision, workspaceId)
+  const inputs = store.getCurrent().conversations.filter((conversation) => conversation.workspaceId === workspaceId
+    && visibleConversation(conversation) && !conversation.snapshotReadError).flatMap((conversation) => (
+    conversation.messages.flatMap((message) => message.role !== 'assistant' ? [] : (message.attachments ?? []).map((attachment) => ({
+      owner,
+      workspaceId,
+      source: { conversationId: conversation.id, messageId: message.id, attachmentId: attachment.id, conversationTitle: conversation.title },
+      attachment,
+      createdAt: message.createdAt,
+      appOwnedSnapshot: isAttachmentPath(attachment.path),
+    })))
+  ))
+  await artifactLibrary.registerHistorical(inputs)
+  artifactWorkspace(revision, workspaceId)
+  return owner
+}
+
 function artifactSourceKeys(conversation: Conversation): Set<string> {
   let keys = publishedArtifactSources.get(conversation)
   if (!keys) {
@@ -5479,6 +5617,7 @@ async function publishGeneratedArtifacts(conversation: Conversation, message: Ch
         throw new Error(`每条消息最多发布 ${MAX_FILE_ATTACHMENTS} 个附件。`)
       }
       const { attachment } = await publishWorkspaceArtifact(conversation, sourcePath, key)
+      await capturePublishedArtifact(conversation, message, attachment)
       message.attachments ||= []
       message.attachments.push(attachment)
     } catch (error) {
@@ -5513,6 +5652,7 @@ async function publishConversationArtifact(conversationId: string, sourcePath: s
     tools: [],
     attachments: [attachment],
   }
+  await capturePublishedArtifact(conversation, message, attachment)
   conversation.messages.push(message)
   conversation.updatedAt = now
   try {
@@ -5730,6 +5870,13 @@ if (!singleInstanceLock) {
 
   app.whenReady().then(async () => {
     setUiLanguage((await store.load()).settings.uiLanguage)
+    ipcMain.on('astra:startArtifactVersionDrag', (event, token: unknown) => {
+      if (typeof token !== 'string') return
+      const prepared = preparedArtifactDrags.get(token)
+      preparedArtifactDrags.delete(token)
+      if (!prepared || prepared.expiresAt < Date.now() || prepared.revision !== authRevision || authChange) return
+      event.sender.startDrag({ file: prepared.path, icon: nativeImage.createEmpty() })
+    })
     registerAttachmentProtocol()
     await rebuildConversationSearch()
     await startCollaborationServer().catch(() => undefined)

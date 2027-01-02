@@ -4,6 +4,14 @@ import type { AutomationState } from '@shared/automation'
 import type { ThemeMode, ThemePreset } from '@shared/appearance'
 import type { CompletionSound } from '@shared/completion-sound'
 import type { UsageRange, UsageSummary } from './usage'
+import type {
+  ArtifactContinuation,
+  ArtifactDiff,
+  ArtifactDragPreparation,
+  ArtifactPreview,
+  ArtifactSeries,
+  ArtifactSeriesPatch,
+} from '@shared/artifact-library'
 
 export type {
   AutomationMode,
@@ -38,8 +46,12 @@ export type ComposerDraft = {
   files: FileAttachmentInput[]
   references: Array<Pick<ConversationSearchResult, 'conversationId' | 'title' | 'workspaceName'>>
   previewReferences: ComposerPreviewReference[]
+  /** The immutable artifact version that must remain attached to this message. */
+  artifactParentVersionId?: string
 }
-export type ComposerDraftPatch = Partial<ComposerDraft>
+export type ComposerDraftPatch = Partial<Omit<ComposerDraft, 'artifactParentVersionId'>> & {
+  artifactParentVersionId?: string | null
+}
 export type RecoveredComposerDraft = { key: string; draft: ComposerDraft; unavailableFiles: string[] }
 
 export type SendMessageResult =
@@ -202,6 +214,7 @@ export type ChatMessage = {
   conversationReferences?: ConversationReference[]
   workspaceDigestSources?: WorkspaceDigestSource[]
   attachments?: FileAttachment[]
+  artifactContinuation?: { parentVersionId: string; targetConversationId: string }
 }
 
 export type TokenUsage = {
@@ -1311,6 +1324,18 @@ export type DesktopApi = {
   confirmWorkspaceMemory(id: string): Promise<WorkspaceMemory>
   deleteWorkspaceMemory(id: string): Promise<void>
   clearWorkspaceMemories(workspaceId: string): Promise<number>
+  listArtifactSeries(revision: number, workspaceId: string): Promise<ArtifactSeries[]>
+  updateArtifactSeries(revision: number, workspaceId: string, seriesId: string, patch: ArtifactSeriesPatch): Promise<void>
+  mergeArtifactSeries(revision: number, workspaceId: string, targetSeriesId: string, sourceSeriesId: string): Promise<void>
+  splitArtifactSeries(revision: number, workspaceId: string, versionId: string): Promise<string>
+  previewArtifactVersion(revision: number, workspaceId: string, versionId: string): Promise<ArtifactPreview>
+  openArtifactVersion(revision: number, workspaceId: string, versionId: string): Promise<void>
+  revealArtifactVersion(revision: number, workspaceId: string, versionId: string): Promise<void>
+  saveArtifactVersionAs(revision: number, workspaceId: string, versionId: string): Promise<string | null>
+  diffArtifactVersions(revision: number, workspaceId: string, leftVersionId: string, rightVersionId: string): Promise<ArtifactDiff>
+  prepareArtifactContinuation(revision: number, workspaceId: string, versionId: string): Promise<ArtifactContinuation>
+  prepareArtifactVersionDrag(revision: number, workspaceId: string, versionId: string): Promise<ArtifactDragPreparation>
+  startArtifactVersionDrag(token: string): void
   searchConversationArtifacts(revision: number, query: string): Promise<ConversationArtifactResult[]>
   previewConversationArtifact(revision: number, target: ConversationArtifactResult): Promise<ConversationArtifactPreview>
   openConversationArtifact(revision: number, target: ConversationArtifactResult): Promise<void>
@@ -1357,7 +1382,7 @@ export type DesktopApi = {
   branchFromMessage(conversationId: string, messageId: string): Promise<Conversation>
   resendMessage(conversationId: string, messageId: string, text: string): Promise<void>
   regenerateMessage(conversationId: string, messageId: string): Promise<void>
-  sendMessage(text: string, files?: FileAttachmentInput[], target?: ConversationTarget, mode?: SendMessageMode, revision?: number, referenceIds?: string[], draftAttempt?: string): Promise<SendMessageResult>
+  sendMessage(text: string, files?: FileAttachmentInput[], target?: ConversationTarget, mode?: SendMessageMode, revision?: number, referenceIds?: string[], draftAttempt?: string, artifactParentVersionId?: string): Promise<SendMessageResult>
   updateConversationModel(target: ConversationTarget, patch: Partial<ConversationModelSelection>): Promise<void>
   updateQueuedMessage(conversationId: string, messageId: string, text: string): Promise<void>
   recallQueuedMessage(revision: number, conversationId: string, messageId: string): Promise<ComposerDraft>

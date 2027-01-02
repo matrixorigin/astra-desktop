@@ -42,6 +42,24 @@ describe('ComposerDraftStore preview references', () => {
     }
   })
 
+  it('persists and clears an artifact parent independently of text edits', async () => {
+    const store = new ComposerDraftStore(await database())
+    try {
+      store.save('owner', 'target', { text: 'Continue v2', artifactParentVersionId: 'version-v2' })
+      store.save('owner', 'target', { text: 'Continue v2 with edits' })
+      expect(store.list('owner')[0].draft.artifactParentVersionId).toBe('version-v2')
+      store.save('owner', 'target', { artifactParentVersionId: null })
+      expect(store.list('owner')[0].draft.artifactParentVersionId).toBeUndefined()
+      expect(() => store.save('owner', 'target', { artifactParentVersionId: '' })).toThrow('草稿数据无效')
+      store.save('owner', 'target', { text: '', artifactParentVersionId: 'version-v3' })
+      expect(store.list('owner')[0].draft.artifactParentVersionId).toBe('version-v3')
+      store.save('owner', 'target', { artifactParentVersionId: null })
+      expect(store.list('owner')).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
   it('migrates an existing drafts table without losing its content', async () => {
     const file = await database()
     const legacy = new DatabaseSync(file)
