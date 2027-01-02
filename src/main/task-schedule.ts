@@ -42,6 +42,16 @@ function validTimestamp(value: unknown): value is string {
   return Number.isFinite(Date.parse(value))
 }
 
+function validTimeZone(value: unknown): value is string {
+  if (typeof value !== 'string' || !value || value.length > 100) return false
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value }).format(0)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** Returns a user-facing validation error, or null when the schedule is valid. */
 export function validateSchedule(schedule: unknown): string | null {
   if (!record(schedule)) return 'Schedule must be an object.'
@@ -61,7 +71,75 @@ export function validateSchedule(schedule: unknown): string | null {
     if (!validTimestamp(schedule.anchorAt)) return 'Interval anchorAt must be a valid ISO timestamp with a time zone.'
     return null
   }
-  return 'Schedule kind must be daily, weekly, or interval.'
+  if (schedule.kind === 'once') {
+    if (!validTimestamp(schedule.at)) return 'Once at must be an absolute ISO timestamp with a time zone.'
+    if (!validTimeZone(schedule.timeZone)) return 'Once timeZone must be a valid IANA time zone.'
+    if (schedule.action !== 'execute' && schedule.action !== 'remind') return 'Once action must be execute or remind.'
+    if (!['ask', 'catch_up', 'skip'].includes(String(schedule.missedPolicy))) return 'Once missedPolicy must be ask, catch_up, or skip.'
+    if (schedule.catchUpWindowMinutes !== undefined
+      && (!Number.isInteger(schedule.catchUpWindowMinutes) || (schedule.catchUpWindowMinutes as number) <= 0
+        || (schedule.catchUpWindowMinutes as number) > 43_200)) {
+      return 'Once catchUpWindowMinutes must be an integer from 1 to 43200.'
+    }
+    return null
+  }
+  return 'Schedule kind must be daily, weekly, interval, or once.'
+}
+
+type ZonedParts = { year: number; month: number; day: number; hour: number; minute: number; second: number }
+
+function zonedParts(value: number, timeZone: string): ZonedParts {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(value)
+  const get = (type: Intl.DateTimeFormatPartTypes): number => Number(parts.find((part) => part.type === type)?.value)
+  return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute'), second: get('second') }
+}
+
+function zoneOffset(value: number, timeZone: string): number {
+  const parts = zonedParts(value, timeZone)
+  const wall = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second)
+  return wall - Math.floor(value / 1000) * 1000
+}
+
+/**
+ * Resolves a wall time without host-time-zone dependence. DST gaps are rejected;
+ * folds require an explicit earlier/later choice instead of silent normalization.
+ */
+export function resolveZonedDateTime(
+  localAt: string,
+  timeZone: string,
+  disambiguation: 'earlier' | 'later' | 'reject' = 'reject',
+): string {
+  if (!validTimeZone(timeZone)) throw new ScheduleValidationError('A valid IANA time zone is required.')
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(localAt)
+  if (!match) throw new ScheduleValidationError('Local date and time must use YYYY-MM-DDTHH:mm.')
+  const values = match.slice(1).map((value) => Number(value ?? 0))
+  const [year, month, day, hour, minute, second] = values
+  if (hour > 23 || minute > 59 || second > 59) throw new ScheduleValidationError('Local date and time is invalid.')
+  const nominal = Date.UTC(year, month - 1, day, hour, minute, second)
+  const nominalDate = new Date(nominal)
+  if (nominalDate.getUTCFullYear() !== year || nominalDate.getUTCMonth() !== month - 1 || nominalDate.getUTCDate() !== day) {
+    throw new ScheduleValidationError('Local date and time is invalid.')
+  }
+  const offsets = new Set([
+    zoneOffset(nominal - 36 * 60 * MINUTE_MS, timeZone),
+    zoneOffset(nominal + 36 * 60 * MINUTE_MS, timeZone),
+  ])
+  const instants = [...offsets].map((offset) => nominal - offset)
+    .filter((instant) => {
+      const parts = zonedParts(instant, timeZone)
+      return parts.year === year && parts.month === month && parts.day === day
+        && parts.hour === hour && parts.minute === minute && parts.second === second
+    })
+    .filter((value, index, all) => all.indexOf(value) === index)
+    .sort((a, b) => a - b)
+  if (!instants.length) throw new ScheduleValidationError('The selected wall time does not exist in this time zone (DST gap).')
+  if (instants.length > 1 && disambiguation === 'reject') {
+    throw new ScheduleValidationError('The selected wall time occurs twice; choose the earlier or later occurrence.')
+  }
+  return new Date(disambiguation === 'later' ? instants.at(-1)! : instants[0]).toISOString()
 }
 
 export function assertValidSchedule(schedule: unknown): asserts schedule is ScheduledTaskSchedule {
@@ -116,7 +194,7 @@ function wallClockInstants(date: Date, time: string): Date[] {
   return [...instants.values()].sort((a, b) => a.getTime() - b.getTime())
 }
 
-function isEligibleDay(schedule: Exclude<ScheduledTaskSchedule, { kind: 'interval' }>, date: Date): boolean {
+function isEligibleDay(schedule: Extract<ScheduledTaskSchedule, { kind: 'daily' | 'weekly' }>, date: Date): boolean {
   return schedule.kind === 'daily' || date.getDay() === schedule.dayOfWeek
 }
 
@@ -130,6 +208,11 @@ function nextCalendarDate(date: Date): Date {
 export function nextRunAfter(schedule: ScheduledTaskSchedule, after: Date | string | number): string {
   assertValidSchedule(schedule)
   const threshold = requireDate(after, 'after').getTime()
+  if (schedule.kind === 'once') {
+    const at = Date.parse(schedule.at)
+    if (at <= threshold) throw new ScheduleValidationError('The once occurrence must be in the future.')
+    return new Date(at).toISOString()
+  }
   if (schedule.kind === 'interval') {
     const anchor = Date.parse(schedule.anchorAt)
     const step = schedule.everyMinutes * MINUTE_MS
@@ -160,6 +243,7 @@ export function nextRunAfter(schedule: ScheduledTaskSchedule, after: Date | stri
 export function latestOccurrence(schedule: ScheduledTaskSchedule, through: Date | string | number): string | undefined {
   assertValidSchedule(schedule)
   const limit = requireDate(through, 'through').getTime()
+  if (schedule.kind === 'once') return Date.parse(schedule.at) <= limit ? new Date(schedule.at).toISOString() : undefined
   if (schedule.kind === 'interval') {
     const anchor = Date.parse(schedule.anchorAt)
     if (limit < anchor) return undefined
@@ -198,6 +282,10 @@ export function summarizeMissedOccurrences(
   const start = requireDate(after, 'after').getTime()
   const end = requireDate(through, 'through').getTime()
   if (end <= start) return { count: 0 }
+  if (schedule.kind === 'once') {
+    const at = Date.parse(schedule.at)
+    return at > start && at <= end ? { count: 1, first: new Date(at).toISOString(), last: new Date(at).toISOString() } : { count: 0 }
+  }
   if (schedule.kind === 'interval') {
     const anchor = Date.parse(schedule.anchorAt)
     const step = schedule.everyMinutes * MINUTE_MS
@@ -255,5 +343,6 @@ export function describeSchedule(schedule: ScheduledTaskSchedule): string {
   assertValidSchedule(schedule)
   if (schedule.kind === 'daily') return `Every day at ${schedule.time}`
   if (schedule.kind === 'weekly') return `Every ${WEEKDAYS[schedule.dayOfWeek]} at ${schedule.time}`
+  if (schedule.kind === 'once') return `Once at ${schedule.at} (${schedule.timeZone}); ${schedule.action}; missed=${schedule.missedPolicy}`
   return `Every ${schedule.everyMinutes} minute${schedule.everyMinutes === 1 ? '' : 's'}, anchored at ${schedule.anchorAt}`
 }

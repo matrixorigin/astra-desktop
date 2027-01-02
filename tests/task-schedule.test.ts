@@ -5,6 +5,7 @@ import {
   countMissedOccurrences,
   describeSchedule,
   latestOccurrence,
+  resolveZonedDateTime,
   nextRunAfter,
   summarizeMissedOccurrences,
   validateSchedule,
@@ -196,5 +197,29 @@ describe('missed-slot summaries and coalescing', () => {
       .toBe('Every 1 minute, anchored at 2026-01-01T00:00:00Z')
     expect(describeSchedule({ kind: 'interval', everyMinutes: 20, anchorAt: '2026-01-01T00:00:00Z' }))
       .toBe('Every 20 minutes, anchored at 2026-01-01T00:00:00Z')
+  })
+})
+
+describe('one-time absolute schedules and IANA zones', () => {
+  it('validates action, missed policy, absolute instant and zone', () => {
+    const valid = { kind: 'once', at: '2026-03-08T07:30:00Z', timeZone: 'America/New_York', action: 'execute', missedPolicy: 'ask' }
+    expect(validateSchedule(valid)).toBeNull()
+    expect(validateSchedule({ ...valid, timeZone: 'Mars/Olympus' })).not.toBeNull()
+    expect(validateSchedule({ ...valid, at: '2026-03-08T03:30:00' })).not.toBeNull()
+    expect(validateSchedule({ ...valid, action: 'execute-twice' })).not.toBeNull()
+    expect(validateSchedule({ ...valid, missedPolicy: 'always-rerun' })).not.toBeNull()
+    expect(nextRunAfter(valid, '2026-03-01T00:00:00Z')).toBe('2026-03-08T07:30:00.000Z')
+    expect(() => nextRunAfter(valid, '2026-03-08T07:30:00Z')).toThrow('future')
+  })
+
+  it('rejects a DST gap instead of silently normalizing it', () => {
+    expect(() => resolveZonedDateTime('2026-03-08T02:30', 'America/New_York')).toThrow('does not exist')
+    expect(resolveZonedDateTime('2026-03-08T03:30', 'America/New_York')).toBe('2026-03-08T07:30:00.000Z')
+  })
+
+  it('requires and honors an explicit choice for a DST fold', () => {
+    expect(() => resolveZonedDateTime('2026-11-01T01:30', 'America/New_York')).toThrow('occurs twice')
+    expect(resolveZonedDateTime('2026-11-01T01:30', 'America/New_York', 'earlier')).toBe('2026-11-01T05:30:00.000Z')
+    expect(resolveZonedDateTime('2026-11-01T01:30', 'America/New_York', 'later')).toBe('2026-11-01T06:30:00.000Z')
   })
 })

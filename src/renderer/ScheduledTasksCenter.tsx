@@ -137,6 +137,7 @@ function timestamp(value: string): number {
 function describeSchedule(schedule: ScheduledTaskSchedule): string {
   if (schedule.kind === 'daily') return ui`每天 ${schedule.time}（本地时间）`
   if (schedule.kind === 'weekly') return ui`每${WEEKDAYS[schedule.dayOfWeek]} ${schedule.time}（本地时间）`
+  if (schedule.kind === 'once') return `${formatTime(schedule.at)} · ${schedule.timeZone}`
   return ui`每 ${schedule.everyMinutes} 分钟；锚点 ${formatTime(schedule.anchorAt)}`
 }
 
@@ -159,6 +160,7 @@ function taskState(task: ScheduledTask, activeRun?: ScheduledTaskRun): { label: 
 }
 
 function buildSchedule(values: ScheduledTaskFormValues, task: ScheduledTask | null): ScheduledTaskSchedule {
+  if (values.scheduleKind === 'once' && task?.schedule.kind === 'once') return task.schedule
   if (values.scheduleKind === 'daily') return { kind: 'daily', time: values.dailyTime }
   if (values.scheduleKind === 'weekly') {
     return { kind: 'weekly', dayOfWeek: values.weeklyDay, time: values.weeklyTime }
@@ -732,7 +734,7 @@ export function ScheduledTasksCenter({
                                 <Tag color={state.color}>{state.label}</Tag>
                               </span>
                               <span className="scheduled-task-workspace">{workspaceName(snapshot, task.workspaceId)}</span>
-                              <span className="scheduled-task-meta">{ui("下次运行：")}{task.enabled ? formatTime(task.nextRunAt) : ui("已停用")}
+                              <span className="scheduled-task-meta">{ui("下次运行：")}{task.enabled ? formatTime(task.nextRunAt ?? undefined) : ui("已停用")}
                               </span>
                               <span className="scheduled-task-meta">{ui("最近运行：")}{formatTime(task.lastRunAt)}{latestRun ? ` · ${RUN_STATUS_LABELS[latestRun.status]}` : ''}
                               </span>
@@ -891,7 +893,7 @@ export function ScheduledTasksCenter({
                         {
                           key: 'next-run',
                           label: ui("下次运行"),
-                          children: selected.enabled ? formatTime(selected.nextRunAt) : ui`已停用（原计划 ${formatTime(selected.nextRunAt)}）`,
+                          children: selected.enabled ? formatTime(selected.nextRunAt ?? undefined) : ui`已停用（原计划 ${formatTime(selected.nextRunAt ?? undefined)}）`,
                         },
                         { key: 'last-run', label: ui("最近运行"), children: formatTime(selected.lastRunAt) },
                         { key: 'schedule', label: ui("计划"), children: describeSchedule(selected.schedule) },

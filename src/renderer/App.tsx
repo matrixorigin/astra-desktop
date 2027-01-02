@@ -1770,7 +1770,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
   }, [conversation])
 
   useLayoutEffect(() => {
-    if (!notificationTarget || view !== 'chat' || notificationTarget.conversationId !== conversation?.id) return
+    if (!notificationTarget || view !== 'chat' || !conversation || notificationTarget.conversationId !== conversation.id) return
     if (notificationTarget.messageId) {
       const index = conversation.messages.findIndex((item) => item.id === notificationTarget.messageId)
       if (index < 0 && notificationTarget.searchHit && !pendingConversationId) {

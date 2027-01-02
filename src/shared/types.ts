@@ -121,6 +121,20 @@ export interface WorkspaceTaskTemplate {
 
 export type WorkspaceTaskTemplateInput = Omit<WorkspaceTaskTemplate, 'id' | 'workspaceId'>
 
+export interface TaskReuseSource {
+  messageId: string
+  kind: 'request' | 'applied_interjection' | 'verified_command'
+  text: string
+}
+
+export interface TaskReuseDraft extends WorkspaceTaskTemplateInput {
+  conversationId: string
+  workspaceId: string
+  sourceMessageId: string
+  sources: TaskReuseSource[]
+  warnings: string[]
+}
+
 export type WorkspaceMetadataPatch = {
   name?: string
   pinned?: boolean
@@ -614,6 +628,54 @@ export type ScheduledTaskSchedule =
   | { kind: 'daily'; time: string }
   | { kind: 'weekly'; dayOfWeek: number; time: string }
   | { kind: 'interval'; everyMinutes: number; anchorAt: string }
+  | {
+      kind: 'once'
+      at: string
+      timeZone: string
+      action: 'execute' | 'remind'
+      missedPolicy: 'ask' | 'catch_up' | 'skip'
+      catchUpWindowMinutes?: number
+    }
+
+export type ScheduledTaskNotificationMode = 'always' | 'changed' | 'errors' | 'daily_summary'
+
+export interface ScheduledTaskNotificationPolicy {
+  mode: ScheduledTaskNotificationMode
+  /** Optional stable fields used by the structured comparison contract. */
+  comparisonFields?: string[]
+  dailyTime?: string
+}
+
+export type ScheduledTaskComparisonValue = string | number | boolean | null
+export interface ScheduledTaskComparisonPayload {
+  version: 1
+  items: Array<{ id: string; values: Record<string, ScheduledTaskComparisonValue> }>
+  businessStatus?: 'normal' | 'attention' | 'failed'
+}
+
+export interface ScheduledTaskComparisonBaseline {
+  sourceRunId: string
+  capturedAt: string
+  payload: ScheduledTaskComparisonPayload
+}
+
+export interface ScheduledTaskComparisonResult {
+  status: 'baseline' | 'unchanged' | 'changed' | 'incomparable' | 'failed' | 'repeated_failure' | 'recovered'
+  added: string[]
+  removed: string[]
+  changed: string[]
+  reason?: string
+}
+
+export interface ScheduledTaskNotificationDecision {
+  key: string
+  deliver: boolean
+  banner: boolean
+  sound: boolean
+  unread: boolean
+  reason: string
+  createdAt: string
+}
 
 export type ScheduledTaskRunStatus =
   | 'queued'
@@ -637,12 +699,18 @@ export interface ScheduledTask {
   permissionMode: ScheduledTaskPermissionMode
   schedule: ScheduledTaskSchedule
   enabled: boolean
-  nextRunAt: string
+  nextRunAt: string | null
   createdAt: string
   updatedAt: string
   lastRunAt?: string
   moiOwner?: string
   lastError?: string
+  sourceMessageId?: string
+  clientRequestId?: string
+  notificationPolicy?: ScheduledTaskNotificationPolicy
+  comparisonBaseline?: ScheduledTaskComparisonBaseline
+  consecutiveFailure?: { signature: string; count: number }
+  missedOnce?: { scheduledFor: string; detectedAt: string; runId: string }
 }
 
 export interface ScheduledTaskRun {
@@ -664,6 +732,11 @@ export interface ScheduledTaskRun {
   error?: string
   missedCount?: number
   approvalOutcome?: 'allowed_once' | 'denied' | 'timed_out'
+  comparison?: ScheduledTaskComparisonPayload
+  comparisonResult?: ScheduledTaskComparisonResult
+  notificationDecisions?: ScheduledTaskNotificationDecision[]
+  resolutionRequired?: boolean
+  submissionState?: 'queued' | 'submitted' | 'unknown'
 }
 
 export interface ScheduledTaskInput {
@@ -675,6 +748,9 @@ export interface ScheduledTaskInput {
   permissionMode: ScheduledTaskPermissionMode
   schedule: ScheduledTaskSchedule
   enabled?: boolean
+  sourceMessageId?: string
+  clientRequestId?: string
+  notificationPolicy?: ScheduledTaskNotificationPolicy
 }
 
 export type ScheduledTaskPatch = Partial<Omit<ScheduledTaskInput, 'workspaceId'>> & {
@@ -1109,7 +1185,7 @@ export interface Approval {
 export type DesktopNotificationKind = 'completed' | 'failed' | 'approval' | 'collaboration'
 
 export interface NotificationTarget {
-  conversationId: string
+  conversationId?: string
   messageId?: string
   approvalId?: string
   scheduledTaskId?: string
@@ -1251,6 +1327,7 @@ export interface DesktopSnapshot {
 
 export type DesktopApi = {
   saveTaskTemplate(workspaceId: string, id: string | null, input: WorkspaceTaskTemplateInput): Promise<void>
+  extractTaskReuseDraft(conversationId: string, messageId: string): Promise<TaskReuseDraft>
   deleteTaskTemplate(workspaceId: string, id: string): Promise<void>
   setMessageBookmark(conversationId: string, messageId: string, saved: boolean): Promise<void>
   readMessageBookmark(conversationId: string, messageId: string): Promise<string>
@@ -1304,6 +1381,8 @@ export type DesktopApi = {
   setScheduledTaskEnabled(id: string, enabled: boolean): Promise<ScheduledTask>
   deleteScheduledTask(id: string): Promise<void>
   runScheduledTaskNow(id: string): Promise<ScheduledTaskRun>
+  resolveMissedScheduledRun(runId: string, action: 'run' | 'skip'): Promise<ScheduledTaskRun>
+  resolveScheduleTime(localAt: string, timeZone: string, disambiguation: 'earlier' | 'later' | 'reject'): Promise<string>
   cancelScheduledRun(runId: string): Promise<ScheduledTaskRun>
   listWorkspaceMemories(workspaceId?: string): Promise<WorkspaceMemory[]>
   createWorkspaceMemory(workspaceId: string, kind: WorkspaceMemoryKind, content: string): Promise<WorkspaceMemory>
