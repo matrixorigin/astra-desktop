@@ -5,7 +5,7 @@
   ],
   "environment": {
     "appVersion": "0.1.33",
-    "buildCommit": "64b8bf5ca",
+    "buildCommit": "1409d99ee",
     "cliVersion": "0.2.15-notifications-test",
     "cli": "tests/fixtures/fake-notifications-astra.mjs (synthetic JSON-RPC fixture)",
     "runtime": "Electron with isolated user-data and local-state directories",
