@@ -26,7 +26,7 @@ export function isIntentionalInterruption(status: string, requested: boolean, er
 export function describeTurnError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
   if (isActiveRunError(error)) return 'Astra 仍在结束上一个任务，请稍后重试。'
-  if (/timed out/i.test(message)) return 'Astra 响应超时，任务已停止。请重试。'
+  if (/timed out/i.test(message)) return 'Astra 响应超时，原任务结果尚未确认。请检查原任务，不要直接重复执行。'
   return message
 }
 

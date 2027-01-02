@@ -48,7 +48,7 @@ describe('Astra subagent inspection', () => {
       runId: 'child', parentRunId: 'root', depth: 1, name: 'Research agent', status: 'completed', createdAt: '2026-11-27T00:00:00Z',
     }])
     expect(messagesForRun(parsed, 'child').map((message) => message.text)).toEqual(['Research the topic', 'Findings ready'])
-    expect(messagesForRun(parsed, 'child')[1].steps?.[0]).toMatchObject({ kind: 'read', title: '读取文件', detail: '/workspace/acceptance.md' })
+    expect(messagesForRun(parsed, 'child')[1].steps?.[0]).toMatchObject({ kind: 'read', title: '读取文件', detail: '/workspace/acceptance.md', status: 'running' })
     expect(messagesForRun(parsed, 'root').map((message) => message.text)).toEqual(['Parent answer'])
   })
 

@@ -90,6 +90,23 @@ function eventDescription(event: JsonRecord): string {
   return [pattern, target].filter(Boolean).join(' · ').slice(0, 2000)
 }
 
+function toolRequestStatus(events: JsonRecord[], requestId: string): RunStep['status'] {
+  const event = [...events].reverse().find((candidate) => {
+    if (candidate.type !== 'tool_call_end' && candidate.type !== 'tool_result') return false
+    return (candidate.request_id ?? candidate.call_id ?? candidate.tool_call_id) === requestId
+  })
+  if (!event) return 'running'
+  const raw = event.result ?? event.output
+  let receipt = record(raw)
+  if (typeof raw === 'string') {
+    try { receipt = record(JSON.parse(raw)) } catch { return 'running' }
+  }
+  const success = receipt.success ?? event.success
+  if (success === true) return 'completed'
+  if (success === false) return 'failed'
+  return 'running'
+}
+
 function liveActivityMessages(inspection: AstraSessionInspection, runId: string): ChatMessage[] {
   const transcript = inspection.messagesByRunId.get(runId) || []
   const events = inspection.eventsByRunId.get(runId) || []
@@ -100,12 +117,13 @@ function liveActivityMessages(inspection: AstraSessionInspection, runId: string)
     if (event.type !== 'tool_request') return []
     const name = typeof event.tool === 'string' ? event.tool : '工具调用'
     const definition = stepDefinitionForTool(name)
+    const id = typeof event.request_id === 'string' ? event.request_id : `${runId}:event:${index}`
     return [{
-      id: typeof event.request_id === 'string' ? event.request_id : `${runId}:event:${index}`,
+      id,
       kind: definition.kind,
       title: definition.title,
       detail: eventDescription(event),
-      status: 'completed' as const,
+      status: toolRequestStatus(events, id),
       startedAt: createdAt,
       toolName: name,
     }]

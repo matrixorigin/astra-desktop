@@ -2,7 +2,7 @@ import { isUiLanguage, setUiLanguage, ui } from '@shared/ui-language'
 import { MAX_CONVERSATION_REFERENCES, MAX_FILE_ATTACHMENTS } from '@shared/constants'
 import { isPreviewableRemoteDocument } from '@shared/files'
 import { shouldNotifyTurnResult } from '@shared/notifications'
-import { app, BrowserWindow, clipboard, dialog, powerMonitor, protocol, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, net, powerMonitor, protocol, shell } from 'electron'
 import electronUpdater from 'electron-updater'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -25,6 +25,16 @@ import { shouldCreateStepCheckpoint, stepCheckpointLabel } from './task-checkpoi
 import { AppCloseGuard } from './app-close-guard'
 import { activeRunRetryPolicy, describeTurnError, isActiveRunError, isIntentionalInterruption, withActiveRunRetry } from './turn-recovery'
 import { isTransientConnectionError, MAX_RECONNECT_ATTEMPTS, observeWithReconnect } from './turn-reconnect'
+import { OrdinaryTurnRecovery } from './turn-recovery-service'
+import {
+  captureTurnRecoveryProgress,
+  createTurnRecoveryRecord,
+  markTurnRecoveryDisconnected,
+  matchRecoveryRun,
+  recoveryIdentityMatches,
+  sanitizeTurnRecoveryDiagnostic,
+  updateTurnRecovery,
+} from '@shared/turn-recovery-policy'
 import { collectInterruptedTurns, countRunningTasks, pauseRunningTurns } from './turn-shutdown'
 import { isQueuedUpdateRecovery, queueUpdateRecovery, UPDATE_RECOVERY_PROMPT, updateRecoveryConversationIds, type UpdateRecoveryTurn } from './update-recovery'
 import { cliError, findExecutable, loginAstra, logoutMoi, moiCliArgs, moiDeploymentUrl, readAuth, readModels, readSupportedVersion, refreshCredentials, runCli, startThreadWithAuthRecovery, supportsMoiCliGeneration } from './cli'
@@ -208,6 +218,7 @@ interface ActiveTurn {
   threadId: string
   turnId: string
   userMessageId: string
+  assistantMessageId: string
   process: AstraProcess
   lastActivityAt: number
   quiet: boolean
@@ -288,6 +299,60 @@ function capabilityEventStore(): CapabilityEventStore {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+let ordinaryTurnRecovery: OrdinaryTurnRecovery | undefined
+function turnRecovery(): OrdinaryTurnRecovery {
+  ordinaryTurnRecovery ??= new OrdinaryTurnRecovery({
+    conversations: () => store.getCurrent().conversations.filter(visibleConversation),
+    automaticEnabled: () => store.getCurrent().settings.automaticTurnRecovery !== false,
+    online: () => net.isOnline(),
+    identityValid: (conversation, record) => visibleConversation(conversation) && recoveryIdentityMatches(record, {
+      workspaceId: conversation.workspaceId,
+      owner: moiOwner(auth.session),
+      generation: auth.session?.generation,
+      threadId: conversation.runtimeId || conversation.id,
+    }),
+    inspect: async (conversation, record) => {
+      const revision = authRevision
+      const { session } = await requireRuntimeAuth(revision)
+      const { stdout } = await runCli(executable, [...moiCliArgs(session), 'session', 'show', record.threadId,
+        '--execution', '--transcript', '--run-events'], workspaceForConversation(conversation).path, 20_000)
+        .catch((error) => { throw cliError(error) })
+      await requireRuntimeAuth(revision)
+      if (revision !== authRevision) throw new Error('查询期间登录会话已变化，迟到结果已丢弃。')
+      return parseAstraSessionInspection(JSON.parse(stdout))
+    },
+    save: async (conversation) => {
+      await conversationPersistence.save(conversation)
+      await store.save()
+    },
+    changed: () => broadcast(),
+    terminal: (conversation, message, record) => {
+      const outcome = record.state === 'completed' ? 'completed' : record.state === 'stopped' ? 'interrupted' : 'failed'
+      recordTaskInboxResult(conversation, message, outcome)
+      notifyTurnResult(conversation, message, outcome)
+    },
+    continue: async (conversation, source, preview) => {
+      const record = source.recovery!
+      const original = conversation.messages.find((item) => item.id === record.userMessageId)?.text || ''
+      const remaining = preview.steps.filter((item) => item.result !== 'confirmed_success').map((item) => item.label)
+      const prompt = [
+        '这是已确认停止的原任务的一次受限恢复尝试。只处理恢复预览中尚未完成的部分，不重做已有成功回执的操作。',
+        `原始目标：\n${original}`,
+        `最后确认进展：${record.lastConfirmed?.label || '无可靠工具进展'}`,
+        `待处理范围：${remaining.join('、') || '仅整理最终答复'}`,
+        preview.permissionMode === 'deny' ? '本次禁止调用工具，只整理最终答复。' : '本次只允许只读核对，禁止修改文件、上传、发消息或执行其他写操作。',
+      ].join('\n\n')
+      await startTurn(conversation, prompt, [], undefined, false, {
+        model: record.model,
+        permissionMode: preview.permissionMode,
+        recoveryAttemptOf: record.actionId,
+      })
+    },
+    busy: isConversationBusy,
+  })
+  return ordinaryTurnRecovery
 }
 
 function workspaceMemories(): WorkspaceMemoryStore {
@@ -1629,6 +1694,12 @@ async function handleNotification(conversationId: string, current: AstraProcess,
   } else if (method === 'turn/runBound') {
     if (params.threadId === active.threadId && params.turnId === active.turnId && typeof params.runId === 'string' && params.runId) {
       active.runId ??= params.runId
+      const message = conversation.messages.find((item) => item.id === active.assistantMessageId)
+      if (message?.recovery && message.recovery.runId !== active.runId) {
+        updateTurnRecovery(message.recovery, { runId: active.runId, phase: 'run_bound', state: 'running' }, now)
+        await conversationPersistence.save(conversation)
+        await store.save()
+      }
     }
     await recordCollaborationRun(active)
   } else if (method === 'turn/userIntentApplied' || method === 'turn/userIntentReturned') {
@@ -1697,8 +1768,31 @@ async function handleNotification(conversationId: string, current: AstraProcess,
     const status = String(params.status || 'failed')
     const detail = params.error as { message?: string; code?: string } | undefined
     const interrupted = isIntentionalInterruption(status, interruptedTurns.has(conversationId), detail?.code)
-    const message = [...conversation.messages].reverse().find((item) => item.role === 'assistant')
+    const message = conversation.messages.find((item) => item.id === active.assistantMessageId)
     let outcomeMessage = message
+    const recovery = message?.recovery
+    const stopUnconfirmed = detail?.code === 'turn_stop_unconfirmed'
+    if (recovery) {
+      captureTurnRecoveryProgress(recovery, message!, now)
+      if (stopUnconfirmed) {
+        markTurnRecoveryDisconnected(recovery, message!, new Error(detail?.message || '停止请求的结果尚未确认。'), now)
+        updateTurnRecovery(recovery, {
+          state: 'stop_unconfirmed', cause: 'user_stop', terminalConfirmed: false,
+          diagnostic: { stage: 'execution', code: detail?.code, message: sanitizeTurnRecoveryDiagnostic(detail?.message || '停止请求的结果尚未确认。') },
+        }, now)
+        await conversationPersistence.save(conversation)
+        await store.save()
+      } else {
+        updateTurnRecovery(recovery, {
+          phase: 'settled',
+          state: status === 'completed' ? 'completed' : interrupted ? 'stopped' : 'failed',
+          cause: interrupted ? 'user_stop' : status === 'completed' ? 'unknown' : 'technical',
+          terminalConfirmed: true,
+          resultNotificationAt: now,
+          ...(detail?.message ? { diagnostic: { stage: 'execution' as const, ...(detail.code ? { code: detail.code } : {}), message: sanitizeTurnRecoveryDiagnostic(detail.message) } } : {}),
+        }, now)
+      }
+    }
     if (message) {
       if (status === 'completed') message.status = 'completed'
       else if (interrupted) message.status = 'interrupted'
@@ -1765,6 +1859,7 @@ async function handleNotification(conversationId: string, current: AstraProcess,
       await finalizeTurnCheckpoint(conversation, active, outcome, message)
       await conversationPersistence.save(conversation)
       await store.save()
+      if (recovery && !recovery.terminalConfirmed) turnRecovery().reschedule()
     } finally {
       publishedArtifactSources.delete(conversation)
       await disposeWorkspaceTree(active.changeBaseline).catch(() => undefined)
@@ -1845,9 +1940,25 @@ async function failTurn(
     const streaming = message?.status === 'streaming'
     if (!active && !streaming) return
     let outcomeMessage = message
+    const outcome = interrupted || connectionLost ? 'interrupted' : 'failed'
+    const now = new Date().toISOString()
+    if (conversation && message?.recovery) {
+      if (connectionLost) {
+        markTurnRecoveryDisconnected(message.recovery, message, text, now)
+        await conversationPersistence.save(conversation)
+        await store.save()
+      } else {
+        captureTurnRecoveryProgress(message.recovery, message, now)
+        updateTurnRecovery(message.recovery, {
+          phase: 'settled', state: interrupted ? 'stopped' : 'failed', cause: interrupted ? 'user_stop' : 'technical',
+          terminalConfirmed: true, resultNotificationAt: now,
+          diagnostic: { stage: active ? 'execution' : 'admission', message: sanitizeTurnRecoveryDiagnostic(text) },
+        }, now)
+      }
+    }
     if (conversation && message && streaming) {
-      message.status = interrupted ? 'interrupted' : 'failed'
-      completeRunningSteps(messageSteps(message), 'failed', new Date().toISOString())
+      message.status = outcome
+      completeRunningSteps(messageSteps(message), 'failed', now)
     }
     if (conversation) {
       if (active) {
@@ -1857,8 +1968,8 @@ async function failTurn(
         id: crypto.randomUUID(),
         role: 'system',
         text: interrupted && !connectionLost ? 'Task stopped.' : text,
-        createdAt: new Date().toISOString(),
-        status: interrupted ? 'interrupted' : 'failed',
+        createdAt: now,
+        status: outcome,
         tools: [],
       }
       conversation.messages.push(outcomeMessage)
@@ -1868,6 +1979,7 @@ async function failTurn(
       recordTaskInboxResult(conversation, outcomeMessage, interrupted ? 'interrupted' : 'failed')
       await conversationPersistence.save(conversation)
       await store.save()
+      if (connectionLost && message?.recovery) turnRecovery().reschedule()
     }
     await finishCollaborationTask(active?.collaborationTaskId, interrupted ? 'interrupted' : 'failed', undefined, text)
     if (conversation) {
@@ -1909,17 +2021,18 @@ function beginTurnReconnect(conversation: Conversation, current: AstraProcess, r
         .catch((error) => { throw cliError(error) })
       await requireRuntimeAuth(revision)
       const inspection = parseAstraSessionInspection(JSON.parse(stdout))
-      const since = Date.parse(conversation.messages.find((item) => item.role === 'assistant' && item.status === 'streaming')?.createdAt || '')
-      const knownRunId = active.runId
-      const run = knownRunId ? inspection.runs.find((item) => item.runId === knownRunId)
-        : inspection.runs.filter((item) => item.depth === 0 && item.createdAt && Date.parse(item.createdAt) >= since)
-          .sort((a, b) => Date.parse(b.createdAt!) - Date.parse(a.createdAt!))[0]
-      if (!run) throw new Error('网络连接恢复时尚未找到原任务，请等待服务端同步。')
-      active.runId = run.runId
-      const completed = /^(completed|succeeded|finished)$/i.test(run.status)
-      const failed = /^(failed|cancelled|canceled|interrupted|stopped)$/i.test(run.status)
+      const match = matchRecoveryRun({ runId: active.runId }, inspection.runs)
+      if (match.kind !== 'matched') {
+        const detail = match.kind === 'missing_id'
+          ? '尚未保存原任务的稳定 runId，不能按开始时间猜测最近运行。'
+          : match.kind === 'ambiguous' ? '原 runId 存在多个候选，保持结果待确认。' : 'session show 暂未返回原 runId，请等待服务端同步。'
+        throw new Error(detail)
+      }
+      const { run } = match
+      const done = match.terminalConfirmed
       return {
-        done: completed || failed, completed, failed, messages: messagesForRun(inspection, run.runId),
+        done, completed: match.state === 'completed', failed: match.state === 'failed', stopped: match.state === 'stopped',
+        messages: messagesForRun(inspection, run.runId),
         runId: guidanceRunId, events: guidanceRunId ? inspection.eventsByRunId.get(guidanceRunId) ?? [] : [],
       }
     },
@@ -1943,7 +2056,7 @@ function beginTurnReconnect(conversation: Conversation, current: AstraProcess, r
       active.quiet = false
       if (observation.done) {
         await handleNotification(conversation.id, current, 'turn/completed', {
-          turn: { id: active.turnId }, status: observation.completed ? 'completed' : 'failed',
+          turn: { id: active.turnId }, status: observation.completed ? 'completed' : observation.stopped ? 'interrupted' : 'failed',
           ...(observation.failed ? { error: { message: '服务端确认原任务已结束且未成功，请检查任务记录后继续。' } } : {}),
         })
       } else {
@@ -3382,6 +3495,16 @@ async function startTurn(
         model: effectiveExecution.model,
         ...(workspaceDigest ? { workspaceDigestSources: workspaceDigest.sources } : {}),
       }
+      const ordinary = !effectiveExecution.scheduledRunId && !collaborationTask && !continuationTask
+        && !conversation.delegatedWorkspace && !conversation.delegatedAgent && !conversation.sideTask && !conversation.subagent
+      if (ordinary) {
+        assistantMessage.recovery = createTurnRecoveryRecord({
+          actionId: crypto.randomUUID(), conversationId, messageId: assistantMessage.id, userMessageId: pendingUserMessageId!,
+          workspaceId: conversation.workspaceId, owner: moiOwner(observed.session), generation: observed.session?.generation,
+          threadId: conversation.runtimeId || conversation.id, model: effectiveExecution.model,
+          permissionMode: effectiveExecution.permissionMode, recoveryAttemptOf: effectiveExecution.recoveryAttemptOf, now,
+        })
+      }
       conversation.messages.push(assistantMessage)
       onMessageRecorded?.()
       titleSource = prompt || `文件附件 × ${attachments.length}`
@@ -3463,6 +3586,19 @@ async function startTurn(
           scheduledAdmissions.set(scheduledRunId, new Promise<void>((resolve) => { finishAdmission = resolve }))
         }
       }
+      const recovery = assistantMessage?.recovery
+      if (recovery) {
+        updateTurnRecovery(recovery, { threadId: bound.threadId, phase: 'sent' }, new Date().toISOString())
+        if (!queuedMessageId) {
+          await conversationPersistence.save(conversation)
+          await store.save()
+        }
+      }
+      // The operation identity and original message must be durable before the first turn/start.
+      if (queuedMessageId) {
+        queuedPersistence ??= persistRecordedTurn(assistantMessage!)
+        await queuedPersistence
+      }
       const admission = current.request('turn/start', turnParams(bound.threadId, turnText, {
         model: effectiveExecution.model,
         permissionMode: effectiveExecution.permissionMode,
@@ -3475,12 +3611,15 @@ async function startTurn(
           effectiveExecution.scheduledRunId || conversation.delegatedWorkspace ? undefined : automationInstructions(),
         ].filter(Boolean).join('\n\n'),
       }))
-      if (queuedMessageId) queuedPersistence ??= persistRecordedTurn(assistantMessage!)
-      // Finish the draft write before retrying or recording an admission failure.
       const [result, persistence] = await Promise.allSettled([admission, queuedPersistence])
       if (result.status === 'rejected') throw result.reason
       const id = (result.value.turn as { id?: unknown })?.id
       if (typeof id !== 'string' || !id) throw new Error('Astra did not return a task ID.')
+      if (assistantMessage?.recovery) {
+        updateTurnRecovery(assistantMessage.recovery, { turnId: id, phase: 'admitted', state: 'running' }, new Date().toISOString())
+        await conversationPersistence.save(conversation)
+        await store.save()
+      }
       return {
         ...bound,
         turnId: id,
@@ -3508,6 +3647,7 @@ async function startTurn(
       threadId,
       turnId,
       userMessageId: pendingUserMessageId!,
+      assistantMessageId: assistantMessage!.id,
       process: acceptedProcess,
       lastActivityAt: Date.now(),
       quiet: false,
@@ -5214,6 +5354,30 @@ function desktopCommands(): DesktopCommands {
     createTaskCheckpoint: (conversationId, label) => createManualTaskCheckpoint(String(conversationId), label),
     repairTaskCheckpoints: (conversationId) => repairTaskCheckpoints(String(conversationId)),
     resumeTaskCheckpoint: (conversationId, checkpointId, options) => resumeTaskCheckpoint(String(conversationId), String(checkpointId), options),
+    checkTurnRecovery: async (conversationId, messageId) => {
+      const revision = authRevision
+      await requireRuntimeAuth(revision)
+      await conversationPersistence.hydrate()
+      return turnRecovery().check(String(conversationId), String(messageId))
+    },
+    stopTurnRecoveryTracking: async (conversationId, messageId) => {
+      const revision = authRevision
+      await requireRuntimeAuth(revision)
+      await conversationPersistence.hydrate()
+      return turnRecovery().stopTracking(String(conversationId), String(messageId))
+    },
+    previewTurnRecovery: async (conversationId, messageId) => {
+      const revision = authRevision
+      await requireRuntimeAuth(revision)
+      await conversationPersistence.hydrate()
+      return turnRecovery().preview(String(conversationId), String(messageId))
+    },
+    continueTurnRecovery: async (conversationId, messageId, previewId) => {
+      const revision = authRevision
+      await requireRuntimeAuth(revision)
+      await conversationPersistence.hydrate()
+      return turnRecovery().continue(String(conversationId), String(messageId), String(previewId))
+    },
     branchFromTaskCheckpoint: (conversationId, checkpointId) => branchFromTaskCheckpoint(String(conversationId), String(checkpointId)),
     branchFromMessage,
     resendMessage,
@@ -5768,6 +5932,7 @@ if (!singleInstanceLock) {
     await recoverCollaborationTasksAfterRestart()
     await drainUpdateRecoveryTasks()
     await scheduledTaskService?.start()
+    turnRecovery().scheduleAll()
     await broadcast()
     if (updateReadyPath) await writeFile(updateReadyPath, `${process.pid}:${app.getVersion()}`, { flag: 'wx', mode: 0o600 })
   }).catch((error) => {
@@ -5781,9 +5946,13 @@ if (!singleInstanceLock) {
   })
   powerMonitor.on('resume', () => {
     checkForUpdatesInBackground('foreground')
+    turnRecovery().reschedule()
     void scheduledTaskService?.tick().catch((error) => console.error('Scheduled task catch-up failed:', errorText(error)))
   })
-  app.on('browser-window-focus', () => checkForUpdatesInBackground('foreground'))
+  app.on('browser-window-focus', () => {
+    checkForUpdatesInBackground('foreground')
+    turnRecovery().reschedule()
+  })
   app.on('before-quit', (event) => {
     if (waitForAuthBeforeQuit(event) || closeGuard.handleClose(event)) return
     clearInterval(turnStallWatchdog)
