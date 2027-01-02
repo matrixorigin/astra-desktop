@@ -131,6 +131,31 @@ describe('ordinary turn recovery service', () => {
     service.reschedule()
   })
 
+  it('persists the consumed attempt and original deadline before inspection begins', async () => {
+    const { message, record, host } = fixture()
+    markTurnRecoveryDisconnected(record, message, new Error('network offline'), now)
+    host.now = () => new Date(now)
+    const persisted: TurnRecoveryRecord[] = []
+    host.save = vi.fn(async () => { persisted.push(structuredClone(record)) })
+    let persistedAtInspect: TurnRecoveryRecord[] = []
+    host.inspect = vi.fn(async () => {
+      persistedAtInspect = structuredClone(persisted)
+      return inspection('running')
+    })
+    const service = new OrdinaryTurnRecovery(host)
+
+    await service.check('conversation', 'assistant', true)
+
+    expect(persistedAtInspect).toHaveLength(1)
+    expect(persistedAtInspect[0].automatic).toMatchObject({
+      attempts: 1,
+      deadlineAt: '2027-01-02T00:30:00.000Z',
+    })
+    expect(host.save).toHaveBeenCalledTimes(2)
+    record.terminalConfirmed = true
+    service.reschedule()
+  })
+
   it('does not query while offline', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(now)

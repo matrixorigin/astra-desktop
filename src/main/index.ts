@@ -1780,6 +1780,8 @@ async function handleNotification(conversationId: string, current: AstraProcess,
           state: 'stop_unconfirmed', cause: 'user_stop', terminalConfirmed: false,
           diagnostic: { stage: 'execution', code: detail?.code, message: sanitizeTurnRecoveryDiagnostic(detail?.message || '停止请求的结果尚未确认。') },
         }, now)
+        await conversationPersistence.save(conversation)
+        await store.save()
       } else {
         updateTurnRecovery(recovery, {
           phase: 'settled',
@@ -1941,8 +1943,11 @@ async function failTurn(
     const outcome = interrupted || connectionLost ? 'interrupted' : 'failed'
     const now = new Date().toISOString()
     if (conversation && message?.recovery) {
-      if (connectionLost) markTurnRecoveryDisconnected(message.recovery, message, text, now)
-      else {
+      if (connectionLost) {
+        markTurnRecoveryDisconnected(message.recovery, message, text, now)
+        await conversationPersistence.save(conversation)
+        await store.save()
+      } else {
         captureTurnRecoveryProgress(message.recovery, message, now)
         updateTurnRecovery(message.recovery, {
           phase: 'settled', state: interrupted ? 'stopped' : 'failed', cause: interrupted ? 'user_stop' : 'technical',

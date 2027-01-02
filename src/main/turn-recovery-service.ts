@@ -82,7 +82,11 @@ export class OrdinaryTurnRecovery {
         }
         return record
       }
-      record.automatic = { ...record.automatic!, attempts: record.automatic!.attempts + 1, nextCheckAt: undefined }
+      updateTurnRecovery(record, {
+        automatic: { ...record.automatic!, attempts: record.automatic!.attempts + 1, nextCheckAt: undefined },
+      }, this.now())
+      // Persist the consumed attempt and original deadline before a network call can crash or hang.
+      await this.host.save(initial.conversation)
     }
     const previousTerminal = record.terminalConfirmed
     try {

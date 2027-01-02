@@ -206,7 +206,11 @@ export function recoveryFingerprint(record: TurnRecoveryRecord, message: ChatMes
 
 function recoveryStepScope(step: RunStep): TurnRecoveryStepEvidence['scope'] {
   if (step.kind === 'thinking' || step.kind === 'message') return 'none'
-  if (step.kind === 'read' || step.kind === 'search' || step.kind === 'web') return 'read_only'
+  if (step.kind === 'read' || step.kind === 'search') return 'read_only'
+  if (step.kind === 'web') {
+    const tool = step.toolName?.toLowerCase()
+    return tool === 'web_fetch' || tool === 'web_search' ? 'read_only' : 'write_or_unknown'
+  }
   return 'write_or_unknown'
 }
 

@@ -152,6 +152,22 @@ describe('safe continuation preview', () => {
     expect(preview).toMatchObject({ canContinue: true, permissionMode: 'plan', blockers: [] })
   })
 
+  it('does not mistake browser controls for read-only web receipts', () => {
+    const saved = record()
+    updateTurnRecovery(saved, { state: 'failed', terminalConfirmed: true, phase: 'settled' }, now)
+    const browser = buildTurnRecoveryPreview(saved, message([
+      { ...step('click', 'web', 'completed'), toolName: 'browser_click' },
+    ]))
+    expect(browser.steps[0].scope).toBe('write_or_unknown')
+    expect(browser.permissionMode).toBe('deny')
+
+    const fetch = buildTurnRecoveryPreview(saved, message([
+      { ...step('fetch', 'web', 'completed'), toolName: 'web_fetch' },
+    ]))
+    expect(fetch.steps[0].scope).toBe('read_only')
+    expect(fetch.permissionMode).toBe('plan')
+  })
+
   it('uses no-tool enforcement when only response composition remains', () => {
     const saved = record()
     updateTurnRecovery(saved, { state: 'stopped', terminalConfirmed: true, phase: 'settled' }, now)
