@@ -46,8 +46,12 @@ export type ComposerDraft = {
   files: FileAttachmentInput[]
   references: Array<Pick<ConversationSearchResult, 'conversationId' | 'title' | 'workspaceName'>>
   previewReferences: ComposerPreviewReference[]
+  /** The immutable artifact version that must remain attached to this message. */
+  artifactParentVersionId?: string
 }
-export type ComposerDraftPatch = Partial<ComposerDraft>
+export type ComposerDraftPatch = Partial<Omit<ComposerDraft, 'artifactParentVersionId'>> & {
+  artifactParentVersionId?: string | null
+}
 export type RecoveredComposerDraft = { key: string; draft: ComposerDraft; unavailableFiles: string[] }
 
 export type SendMessageResult =

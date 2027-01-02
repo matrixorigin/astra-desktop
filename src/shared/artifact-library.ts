@@ -43,6 +43,7 @@ export type ArtifactSeriesPatch = {
 export type ArtifactPreview =
   | { kind: 'image'; url: string }
   | { kind: 'text'; content: string }
+  | { kind: 'document'; name: string; mimeType: string; dataUrl: string }
   | { kind: 'external' }
 
 export type ArtifactContinuation = {

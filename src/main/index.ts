@@ -3904,11 +3904,17 @@ async function recallQueuedMessage(revision: number, conversationId: string, mes
   const references = [...new Map([...(saved?.draft.references ?? []), ...(message.conversationReferences ?? [])]
     .map(({ conversationId, title, workspaceName }) => [conversationId, { conversationId, title, workspaceName }])).values()]
   const previewReferences = saved?.draft.previewReferences ?? []
+  const savedParent = saved?.draft.artifactParentVersionId
+  const messageParent = message.artifactContinuation?.parentVersionId
+  if (savedParent && messageParent && savedParent !== messageParent) {
+    throw new Error(ui("当前草稿和排队消息关联了不同的成果版本，请先处理其中一个。"))
+  }
   const draft = {
     text: [saved?.draft.text, message.text].filter(Boolean).join('\n\n'),
     files: [...(saved?.draft.files ?? []), ...files],
     references,
     previewReferences,
+    ...((savedParent ?? messageParent) ? { artifactParentVersionId: savedParent ?? messageParent } : {}),
   }
   const attachmentCount = draft.files.length + previewReferences.filter((reference) => reference.kind === 'image').length
   if (attachmentCount > MAX_FILE_ATTACHMENTS || draft.references.length > MAX_CONVERSATION_REFERENCES) {

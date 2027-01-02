@@ -418,6 +418,9 @@ export class ArtifactLibraryStore {
   async preview(owner: string, workspaceId: string, id: string): Promise<ArtifactPreview> {
     const { contents, version } = await this.verifiedFile(owner, workspaceId, id)
     if (version.kind === 'image') return { kind: 'image', url: `data:${version.mimeType};base64,${contents.toString('base64')}` }
+    if (['application/pdf', 'application/vnd.ms-powerpoint', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'].includes(version.mimeType)) {
+      return { kind: 'document', name: version.name, mimeType: version.mimeType, dataUrl: `data:${version.mimeType};base64,${contents.toString('base64')}` }
+    }
     if (version.kind !== 'text') return { kind: 'external' }
     if (contents.length > MAX_TEXT_BYTES) throw new Error('文本成果超过 2 MB，请使用系统应用打开。')
     return { kind: 'text', content: contents.toString('utf8') }

@@ -168,6 +168,14 @@ describe('ArtifactLibraryStore', () => {
     const left = await store.capturePublished(leftInput)
     const right = await store.capturePublished(rightInput)
     expect(await store.diff('owner-a', 'workspace-a', left.id, right.id)).toMatchObject({ kind: 'external' })
-    expect(await store.preview('owner-a', 'workspace-a', left.id)).toEqual({ kind: 'external' })
+    expect(await store.preview('owner-a', 'workspace-a', left.id)).toEqual({
+      kind: 'document', name: left.name, mimeType: 'application/pdf',
+      dataUrl: 'data:application/pdf;base64,' + Buffer.from('pdf one').toString('base64'),
+    })
+    const wordInput = await capture(directory, 'word', 'word bytes')
+    wordInput.attachment.kind = 'document'
+    wordInput.attachment.mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    const word = await store.capturePublished(wordInput)
+    expect(await store.preview('owner-a', 'workspace-a', word.id)).toEqual({ kind: 'external' })
   })
 })
