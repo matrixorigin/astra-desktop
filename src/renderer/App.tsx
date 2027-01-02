@@ -1252,6 +1252,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
   }
   const queuedMessages = conversation?.messages.filter((message) => message.role === 'user' && message.status === 'queued') || []
   const running = snapshot?.runningConversationIds.includes(conversation?.id || '') || false
+  const activeTurnId = running ? snapshot?.activeTurnIds?.[conversation?.id || ''] || null : null
   const canGuideRunningTurn = snapshot?.liveGuidanceConversationIds?.includes(conversation?.id || '') || false
   const lastUserIndex = conversation?.messages.reduce((index, message, current) => (
     message.role === 'user' && message.status !== 'queued' ? current : index
@@ -2862,7 +2863,7 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
       await draftWrites.current
       const result = await window.astraDesktop.sendMessage(text, files, conversationTarget, mode, snapshot?.authRevision,
         draftReferences.map((reference) => reference.conversationId), crypto.randomUUID(), permissionSelection,
-        { conversationId: targetConversationId, action, confirmed })
+        { conversationId: targetConversationId, turnId: activeTurnId, action, confirmed })
       if (result.ok) {
         if (permissionSelection) {
           setPermissionSelections((current) => {

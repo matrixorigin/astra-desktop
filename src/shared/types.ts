@@ -25,6 +25,7 @@ export type SendMessageMode = 'steer' | 'guide' | 'queue' | 'redirect' | 'replac
 export type SendAction = 'send' | 'guide' | 'queue' | 'stop' | 'redirect' | 'replace'
 export type SendMessagePreviewGuard = {
   conversationId: string | null
+  turnId: string | null
   action: SendAction
   confirmed?: boolean
 }
@@ -1234,6 +1235,7 @@ export interface DesktopSnapshot {
   voice?: VoiceInputState
   update?: UpdateSnapshot
   runningConversationIds: string[]
+  activeTurnIds?: Record<string, string>
   stoppingConversationIds?: string[]
   liveGuidanceConversationIds?: string[]
   quietConversationIds?: string[]

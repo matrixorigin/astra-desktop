@@ -63,6 +63,7 @@ const child = spawn(electron, ['.', '--no-sandbox', '--disable-gpu', `--remote-d
     ASTRA_FAKE_MOI_DEPLOYMENT: deployment,
     ASTRA_QA_RPC_LOG: rpcLog,
     ASTRA_QA_LIVE_GUIDANCE: '1',
+    ASTRA_QA_UNIQUE_TURN_IDS: '1',
   },
   stdio: ['ignore', 'ignore', 'pipe'],
 })
@@ -120,7 +121,10 @@ try {
   const call = (method, ...args) => evaluate(`window.astraDesktop.${method}(${args.map((arg) => JSON.stringify(arg)).join(',')})`)
   const scopeA = { workspaceId: 'workspace', conversationId: chatA.id }
   const scopeB = { workspaceId: 'workspace', conversationId: chatB.id }
-  const send = (text, scope, mode, action) => evaluate(`window.astraDesktop.sendMessage(${JSON.stringify(text)}, [], ${JSON.stringify(scope)}, ${JSON.stringify(mode)}, undefined, [], undefined, undefined, { conversationId: ${JSON.stringify(scope.conversationId)}, action: ${JSON.stringify(action)} })`)
+  const send = async (text, scope, mode, action, turnId, confirmed = false) => {
+    const previewTurnId = turnId === undefined ? (await snapshot()).activeTurnIds?.[scope.conversationId] ?? null : turnId
+    return evaluate(`window.astraDesktop.sendMessage(${JSON.stringify(text)}, [], ${JSON.stringify(scope)}, ${JSON.stringify(mode)}, undefined, [], undefined, undefined, { conversationId: ${JSON.stringify(scope.conversationId)}, turnId: ${JSON.stringify(previewTurnId)}, action: ${JSON.stringify(action)}, confirmed: ${JSON.stringify(confirmed)} })`)
+  }
   const frames = async () => (await readFile(rpcLog, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
   const turnFor = async (text) => (await frames()).find((frame) => frame.method === 'turn/start'
     && frame.params.input?.some((item) => item.text?.includes(text)))
@@ -208,6 +212,31 @@ try {
   assert.equal(guideFrames[0].params.turnId, uiApproval.turnId)
   checks.push('Explicit ordinary supplement for redirect-like wording emitted one turn/guide and no turn/interrupt')
 
+  const staleTurnId = uiApproval.turnId
+  const queuedNext = await send('后续任务需要审批，不得被旧确认停止', scopeA, 'queue', 'queue')
+  assert.equal(queuedNext.ok, true)
+  await call('respondApproval', uiApproval.id, 'allow_once')
+  const nextApproval = await waitFor(async () => (await snapshot()).approvals.find((item) => item.conversationId === chatA.id
+    && item.turnId !== staleTurnId), 'next queued turn')
+  const nextTurnId = nextApproval.turnId
+  const beforeStale = (await frames()).filter((frame) => frame.method === 'turn/interrupt').length
+  const stale = await send('换成表格展示', scopeA, 'steer', 'redirect', staleTurnId, true)
+  assert.equal(stale.ok, false)
+  assert.match(stale.error, /状态已变化|轮次已变化/)
+  assert.equal((await frames()).filter((frame) => frame.method === 'turn/interrupt').length, beforeStale)
+  assert.equal((await snapshot()).activeTurnIds?.[chatA.id], nextTurnId)
+  assert.ok(!(await snapshot()).conversations.find((item) => item.id === chatA.id).messages.some((item) => item.text === '换成表格展示'))
+
+  const redirected = await send('换成表格展示', scopeA, 'steer', 'redirect', nextTurnId, true)
+  assert.equal(redirected.ok, true)
+  assert.equal(redirected.receipt?.action, 'switch')
+  await waitFor(async () => (await frames()).some((frame) => frame.method === 'turn/interrupt'
+    && frame.params.turnId === nextTurnId), 'confirmed next-turn interrupt')
+  const interrupts = (await frames()).filter((frame) => frame.method === 'turn/interrupt' && frame.params.turnId === nextTurnId)
+  assert.equal(interrupts.length, 1)
+  await waitFor(async () => !(await snapshot()).runningConversationIds.includes(chatA.id), 'redirected turn completion')
+  checks.push('A stale-turn confirmation was rejected without interrupting B; refreshed confirmation interrupted only B once')
+
   const finalSnapshot = await snapshot()
   const result = {
     issues: [361, 367],
@@ -225,7 +254,7 @@ try {
       'Real provider CLI and packaged production build',
       'Application restart persistence and cross-account UI switching',
       'Scheduled/delegated/recovery end-to-end permission runs',
-      'Stale-turn IPC race injection and configured shortcut matrix',
+      'Post-persistence stale-turn fault injection and configured shortcut matrix',
     ],
   }
   await writeFile(path.join(evidence, 'result.json'), JSON.stringify(result, null, 2) + '\n')

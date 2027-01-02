@@ -5,7 +5,7 @@
   ],
   "environment": {
     "appVersion": "0.1.33",
-    "buildCommit": "bdc77357b",
+    "buildCommit": "64b8bf5ca",
     "cliVersion": "0.2.15-notifications-test",
     "cli": "tests/fixtures/fake-notifications-astra.mjs (synthetic JSON-RPC fixture)",
     "runtime": "Electron with isolated user-data and local-state directories",
@@ -16,7 +16,8 @@
     "Real fake-CLI turn/start arguments: A=auto, B=workspace plan, global=prompt",
     "Queued plan snapshot stayed plan after the session default expanded to bypass; the already-running turn stayed auto",
     "Attachment preview updated both ways; canceling redirect confirmation preserved text and attachment",
-    "Explicit ordinary supplement for redirect-like wording emitted one turn/guide and no turn/interrupt"
+    "Explicit ordinary supplement for redirect-like wording emitted one turn/guide and no turn/interrupt",
+    "A stale-turn confirmation was rejected without interrupting B; refreshed confirmation interrupted only B once"
   ],
   "screenshots": [
     "permission-send-preview-1440.png",
@@ -27,6 +28,6 @@
     "Real provider CLI and packaged production build",
     "Application restart persistence and cross-account UI switching",
     "Scheduled/delegated/recovery end-to-end permission runs",
-    "Stale-turn IPC race injection and configured shortcut matrix"
+    "Post-persistence stale-turn fault injection and configured shortcut matrix"
   ]
 }

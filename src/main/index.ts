@@ -492,6 +492,9 @@ async function snapshot(publish = false): Promise<DesktopSnapshot & { revision: 
     update: updateService?.snapshot(),
     voice: voiceInputService?.snapshot() || { status: 'idle', locale: 'zh-CN', elapsedMs: 0 },
     runningConversationIds: runningConversationIds().filter((id) => visibleIds.has(id)),
+    activeTurnIds: Object.fromEntries([...activeTurns.values()]
+      .filter((turn) => visibleIds.has(turn.conversationId))
+      .map((turn) => [turn.conversationId, turn.turnId])),
     stoppingConversationIds: [...interruptedTurns].filter((id) => visibleIds.has(id) && activeTurns.has(id)),
     liveGuidanceConversationIds: [...activeTurns.values()]
       .filter((turn) => visibleIds.has(turn.conversationId) && !turn.scheduledRunId && turn.process.supportsActiveRunGuidance
@@ -2593,8 +2596,11 @@ async function performCollaborationDispatch(
   return data.collaborationTasks.find((item) => item.id === task.id) || task
 }
 
-async function interruptConversation(conversationId: string): Promise<void> {
+async function interruptConversation(conversationId: string, expectedTurn?: ActiveTurn): Promise<void> {
   const active = activeTurns.get(conversationId)
+  if (expectedTurn && active !== expectedTurn) {
+    throw new Error('当前运行轮次已变化，草稿已保留。请重新预览后再发送。')
+  }
   if (!active) {
     if (startingTurns.has(conversationId)) throw new Error('目标对话正在启动，请稍后取消。')
     return
@@ -3677,13 +3683,13 @@ function isQueuedInterjection(message: ChatMessage): boolean {
   return message.role === 'user' && message.status === 'queued' && message.interjection === true
 }
 
-async function interruptForInterjection(conversation: Conversation): Promise<void> {
+async function interruptForInterjection(conversation: Conversation, expectedTurn?: ActiveTurn): Promise<void> {
   const active = activeTurns.get(conversation.id)
-  if (!active || pausingForQuit || interruptedTurns.has(conversation.id)
+  if (!active || (expectedTurn && active !== expectedTurn) || pausingForQuit || interruptedTurns.has(conversation.id)
     || interjectionInterrupts.has(active) || !conversation.messages.some(isQueuedInterjection)) return
   interjectionInterrupts.add(active)
   try {
-    await interruptConversation(conversation.id)
+    await interruptConversation(conversation.id, active)
   } catch (error) {
     if (activeTurns.get(conversation.id) !== active) return
     interjectionInterrupts.delete(active)
@@ -3780,11 +3786,16 @@ async function sendMessage(
     })
     const previewTurn = active
     const checkPreview = (recheckTurn = false) => {
-      if (preview && (preview.conversationId !== (target.conversationId ?? null) || preview.action !== action)) {
+      if (preview && (preview.conversationId !== (target.conversationId ?? null) || preview.action !== action
+        || preview.turnId !== (active?.turnId ?? null))) {
         throw new Error('任务或会话状态已变化，草稿已保留。请核对新的发送方式后重试。')
       }
       if (sendActionNeedsConfirmation(prompt, mode, action) && preview?.confirmed !== true) {
         throw new Error('这条措辞可能停止或改向当前任务，请先确认发送方式。')
+      }
+      if (busy && (action === 'stop' || action === 'redirect' || action === 'replace')
+        && (!active || preview?.turnId !== active.turnId)) {
+        throw new Error('当前运行轮次已变化，草稿已保留。请重新预览后再发送。')
       }
       if (recheckTurn && preview && activeTurns.get(conversation!.id) !== previewTurn) {
         throw new Error('当前运行轮次已变化，草稿已保留。请重新预览后再发送。')
@@ -3811,6 +3822,7 @@ async function sendMessage(
       reconnecting: Boolean(active && recoveryOperations.has(active)),
     })
     checkPreview(true)
+    const actionTurn = active
     const legacy = conversation.referencesSeeded ? [] : conversation.references || []
     if (new Set([...legacy, ...references].map((reference) => reference.conversationId)).size > MAX_CONVERSATION_REFERENCES) {
       throw new Error(`本轮最多引用 ${MAX_CONVERSATION_REFERENCES} 个会话，请减少选择后重试。`)
@@ -3821,7 +3833,7 @@ async function sendMessage(
     if (conversation.archivedAt) delete conversation.archivedAt
     const now = new Date().toISOString()
     if (busy && action === 'stop') {
-      await interruptConversation(conversation.id)
+      await interruptConversation(conversation.id, actionTurn)
       consumeDraft()
       return { ok: true, receipt: { action: 'stop' } }
     }
@@ -3869,10 +3881,7 @@ async function sendMessage(
       if (prompt) pendingConversationTitles.set(conversation.id, { messageId: message.id, text: prompt, fallbackTitle })
     }
     conversation.updatedAt = now
-    try {
-      await conversationPersistence.save(conversation)
-    } catch (error) {
-      // No CLI request has been made; let the originating composer keep this input.
+    const rollbackMessage = () => {
       conversation.messages = conversation.messages.filter((entry) => entry.id !== message.id)
       const candidate = pendingConversationTitles.get(conversation.id)
       if (candidate?.messageId === message.id) pendingConversationTitles.delete(conversation.id)
@@ -3881,7 +3890,19 @@ async function sendMessage(
         if (previousArchivedAt) conversation.archivedAt = previousArchivedAt
         conversation.updatedAt = previousUpdatedAt
       }
+    }
+    try {
+      await conversationPersistence.save(conversation)
+    } catch (error) {
+      // No CLI request has been made; let the originating composer keep this input.
+      rollbackMessage()
       throw error
+    }
+    if (interjection && activeTurns.get(conversation.id) !== actionTurn) {
+      // The confirmed turn may finish while its message is being persisted. Never redirect a later turn.
+      rollbackMessage()
+      await conversationPersistence.save(conversation).catch((error) => console.error('Could not roll back stale interjection:', errorText(error)))
+      throw new Error('当前运行轮次已变化，草稿已保留。请重新预览后再发送。')
     }
     recorded = true
     consumeDraft()
@@ -3891,7 +3912,7 @@ async function sendMessage(
       await broadcast()
       return { ok: true, receipt: { action: 'guidance', messageId: message.id } }
     }
-    if (interjection) void interruptForInterjection(conversation)
+    if (interjection) void interruptForInterjection(conversation, actionTurn)
     await store.save()
     await broadcast()
     await drainQueuedMessages(conversation.id)
