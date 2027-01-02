@@ -50,6 +50,25 @@ describe('MessageList turn timeline', () => {
     expect(markup.match(/data-message-id="answer"/g)).toHaveLength(1)
   })
 
+  it('keeps one outcome when a completed turn has only tool steps', () => {
+    const response = assistant()
+    response.steps!.push({ id: 'tool-only', kind: 'tool', title: '仅工具步骤', status: 'completed', startedAt: response.createdAt })
+    recordTimelineStep(response, 'tool-only')
+    finalizeTimeline(response)
+    const conversation: Conversation = {
+      id: 'chat', title: 'Tool only', model: 'test', createdAt: response.createdAt,
+      updatedAt: response.createdAt, messages: [response], source: 'astra',
+    }
+    const markup = renderToStaticMarkup(createElement(MessageList, {
+      conversation, start: 0, end: 1,
+      onLoadEarlier: vi.fn(), onLoadLater: vi.fn(), onOpenLink: vi.fn(), onOpenDocument: vi.fn(),
+      baseDirectory: '/tmp', onLinkAction: vi.fn(), onEditMessage: vi.fn(), onRegenerateMessage: vi.fn(),
+      onBranchMessage: vi.fn(), canRetry: true, onEditQueued: vi.fn(), onCopyQueued: vi.fn(), onCancelQueued: vi.fn(),
+    }))
+    expect(markup).toContain('仅工具步骤')
+    expect(markup.match(/message-usage/g)).toHaveLength(1)
+  })
+
   it('keeps a legacy assistant response unchanged without a timeline', () => {
     const response = { ...assistant(), text: '旧消息原文', usage: undefined }
     const conversation: Conversation = {

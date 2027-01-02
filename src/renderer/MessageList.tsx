@@ -180,6 +180,8 @@ export const MessageList = memo(function MessageList({
         ) : undefined
         if (item.role === 'assistant' && hasUsableTimeline(item)) {
           const timeline = item.timeline!
+          const outcomeFragmentId = timeline.finalFragmentId
+            ?? (item.status !== 'streaming' ? timeline.fragments.at(-1)?.id : undefined)
           return (
             <div className="turn-timeline" key={item.id} id={`message-${item.id}`} data-message-id={item.id}>
               {timeline.fragments.map((fragment) => {
@@ -191,11 +193,12 @@ export const MessageList = memo(function MessageList({
                   const stepIds = new Set(fragment.stepIds)
                   const steps = (item.steps ?? []).filter((step) => stepIds.has(step.id))
                   if (!steps.length) return null
-                  return renderMessage(item, undefined, fragment.id, { id: fragment.id, kind: 'steps', steps, outcome: false }, false)
+                  const outcome = outcomeFragmentId === fragment.id
+                  return renderMessage(item, outcome ? recapCard : undefined, fragment.id, { id: fragment.id, kind: 'steps', steps, outcome }, false)
                 }
                 const text = timelineText(item, fragment)
                 if (text === undefined) return null
-                const outcome = timeline.finalFragmentId === fragment.id
+                const outcome = outcomeFragmentId === fragment.id
                 return renderMessage(item, outcome ? recapCard : undefined, fragment.id, { id: fragment.id, kind: 'text', text, outcome }, false)
               })}
             </div>
