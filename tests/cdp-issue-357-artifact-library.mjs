@@ -28,6 +28,14 @@ for (const [directory, contents] of [['v1', '报告 v1\n旧内容\n'], ['v2', '�
   await writeFile(path.join(sources, directory, '报告.md'), contents)
 }
 await Promise.all([
+  mkdir(path.join(sources, 'pdf'), { recursive: true }),
+  mkdir(path.join(sources, 'ppt'), { recursive: true }),
+])
+await Promise.all([
+  copyFile(path.join(appRoot, 'tests/fixtures/artifact-library.pdf'), path.join(sources, 'pdf', '报告.pdf')),
+  copyFile(path.join(appRoot, 'tests/fixtures/artifact-library.pptx'), path.join(sources, 'ppt', '演示.pptx')),
+])
+await Promise.all([
   copyFile(path.join(appRoot, 'tests/fixtures/fake-artifact-astra.mjs'), fakeCli),
   copyFile(path.join(appRoot, 'tests/fixtures/electron-artifact-loader.mjs'), path.join(runner, 'loader.mjs')),
   writeFile(path.join(runner, 'package.json'), JSON.stringify({ name: 'astra-issue-357-runner', private: true, type: 'module', main: 'loader.mjs' })),
@@ -103,14 +111,14 @@ async function stop() {
 const call = (method, ...args) => evaluate(`window.astraDesktop.${method}(${args.map((arg) => JSON.stringify(arg)).join(',')})`)
 const revision = async () => (await call('getSnapshot')).authRevision
 const library = async () => call('listArtifactSeries', await revision(), 'workspace')
-const source = (version) => path.join(sources, version, '报告.md')
-async function publish(version, conversationId = null) {
-  const sourcePath = source(version)
+const source = (version, fileName = '报告.md') => path.join(sources, version, fileName)
+async function publish(version, conversationId = null, fileName = '报告.md') {
+  const sourcePath = source(version, fileName)
   const result = await call('sendMessage', `[publish-artifact] ${sourcePath}`, [], { workspaceId: 'workspace', conversationId }, 'queue')
   assert.equal(result.ok, true, JSON.stringify(result))
-  const entry = await waitFor(async () => (await readFile(artifactLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((item) => item.sourcePath === sourcePath && item.ok), `${version} published`)
+  await waitFor(async () => (await readFile(artifactLog, 'utf8')).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).find((item) => item.sourcePath === sourcePath && item.ok), `${version} published`)
   const id = conversationId ?? (await call('getSnapshot')).settings.activeConversationId
-  await waitFor(async () => (await call('getSnapshot')).conversations.find((conversation) => conversation.id === id)?.messages.some((message) => message.role === 'assistant' && message.status === 'completed' && message.attachments?.some((file) => file.name === '报告.md')), `${version} attachment`)
+  await waitFor(async () => (await call('getSnapshot')).conversations.find((conversation) => conversation.id === id)?.messages.some((message) => message.role === 'assistant' && message.status === 'completed' && message.attachments?.some((file) => file.name === fileName)), `${version} attachment`)
   return id
 }
 async function openLibrary() {
@@ -126,9 +134,68 @@ async function selectVersion(id) {
 }
 async function continueVersion(id) {
   await selectVersion(id)
-  await evaluate('(() => { [...document.querySelectorAll(".artifact-version-secondary-actions button")].find((button) => button.textContent.includes("基于此版本继续")).click() })()')
+  await clickArtifactButton('基于此版本继续')
   await waitFor(() => evaluate(`Boolean(document.querySelector('[data-artifact-parent-version-id="${id}"]'))`), 'continuation draft tag')
 }
+const visibleSeriesIds = () => evaluate('[...document.querySelectorAll("[data-series-id]")].map((element) => element.dataset.seriesId)')
+async function expectVisibleSeries(expected, label) {
+  await waitFor(async () => {
+    const actual = await visibleSeriesIds()
+    return actual.length === expected.length && expected.every((id) => actual.includes(id))
+  }, label)
+}
+async function clickArtifactButton(text) {
+  const expression = `[...document.querySelectorAll('.artifact-library-drawer button')].find((button) => button.textContent.trim() === ${JSON.stringify(text)})`
+  await waitFor(() => evaluate(`Boolean(${expression} && !${expression}.disabled)`), `action ${text}`).catch(async (error) => {
+    console.error('action diagnostic', text, JSON.stringify(await evaluate(`({
+      buttons: [...document.querySelectorAll('.artifact-version-actions button')].map((button) => ({ text: button.textContent.trim(), disabled: button.disabled })),
+      selects: [...document.querySelectorAll('.artifact-version-actions .ant-select')].map((select) => select.textContent.trim()),
+      alert: document.querySelector('.artifact-library-drawer .ant-alert')?.textContent,
+    })`)))
+    throw error
+  })
+  await evaluate(`${expression}.click()`)
+}
+async function selectFilter(label, text) {
+  await evaluate(`(() => {
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    const labelled = document.querySelector('[aria-label=' + ${JSON.stringify(JSON.stringify(label))} + ']');
+    const root = labelled?.closest('.ant-select') || labelled;
+    const target = root?.querySelector('.ant-select-selector') || root;
+    if (!target) throw new Error('Missing select: ' + ${JSON.stringify(label)});
+    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+  })()`)
+  await waitFor(() => evaluate(`(() => {
+    const options = [...document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')]
+      .filter((item) => item.getClientRects().length > 0 && item.textContent.includes(${JSON.stringify(text)}));
+    const option = options.at(-1);
+    if (!option) return false;
+    option.click();
+    return true;
+  })()`), `select option ${text}`).catch(async (error) => {
+    console.error('select diagnostic', label, text, JSON.stringify(await evaluate(`({
+      labelled: document.querySelector('[aria-label=' + ${JSON.stringify(JSON.stringify(label))} + ']')?.outerHTML,
+      dropdowns: [...document.querySelectorAll('.ant-select-dropdown')].map((dropdown) => ({ className: dropdown.className, text: dropdown.textContent, rect: dropdown.getBoundingClientRect().toJSON() })),
+    })`)))
+    throw error
+  })
+  await waitFor(() => evaluate(`(() => {
+    const labelled = document.querySelector('[aria-label=' + ${JSON.stringify(JSON.stringify(label))} + ']');
+    const root = labelled?.closest('.ant-select') || labelled;
+    return Boolean(root?.textContent.includes(${JSON.stringify(text)}));
+  })()`), `selected value ${text}`)
+}
+async function selectSegment(text) {
+  await evaluate(`(() => { [...document.querySelectorAll('.artifact-library-toolbar .ant-segmented-item')].find((item) => item.textContent.trim() === ${JSON.stringify(text)}).click() })()`)
+}
+async function setArtifactSearch(text) {
+  await evaluate(`(() => {
+    const input = document.querySelector('input[aria-label="搜索成果名称"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+}
+const deepText = (selector) => `(() => { const walk = (node) => { if (!node) return ''; let value = node.textContent || ''; for (const element of node.querySelectorAll('*')) if (element.shadowRoot) value += ' ' + walk(element.shadowRoot); return value }; return walk(document.querySelector(${JSON.stringify(selector)})) })()`
 async function setComposer(text) {
   await evaluate(`(() => {
     const input = document.querySelector('.composer-input');
@@ -211,11 +278,12 @@ try {
   await evaluate(`(() => {
     const input = document.querySelector('input[aria-label="成果名称"]');
     input.focus();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '董事会汇报');
-    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.select();
   })()`)
+  await send('Input.insertText', { text: '董事会汇报' })
   await waitFor(() => evaluate('document.querySelector(\'input[aria-label="成果名称"]\')?.value === "董事会汇报"'), 'rename input updated')
-  await evaluate('document.querySelector(\'input[aria-label="成果名称"]\').blur()')
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 })
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 })
   await waitFor(async () => (await library()).find((item) => item.id === first.id)?.name === '董事会汇报', 'display rename persisted').catch(async (error) => {
     console.error('rename diagnostic', JSON.stringify({ dom: await evaluate(`({ value: document.querySelector('input[aria-label="成果名称"]')?.value, error: document.querySelector('.artifact-library-drawer .ant-alert')?.textContent })`),
       series: (await library()).map((item) => ({ id: item.id, name: item.name })) }))
@@ -257,6 +325,84 @@ try {
   assert.equal(reopened.name, '董事会汇报')
   assert.equal(reopened.finalizedVersionId, v2.id)
   assert.equal(reopened.versions.find((item) => item.id === v3.id).parentVersionId, v2.id)
+
+  const pdfConversation = await call('newConversation')
+  await publish('pdf', pdfConversation.id, '报告.pdf')
+  const pptConversation = await call('newConversation')
+  await publish('ppt', pptConversation.id, '演示.pptx')
+  const withDocuments = await library()
+  const independentSeries = withDocuments.find((item) => item.id !== first.id && item.versions.some((version) => version.name === '报告.md'))
+  const pdfSeries = withDocuments.find((item) => item.versions.some((version) => version.name === '报告.pdf'))
+  const pptSeries = withDocuments.find((item) => item.versions.some((version) => version.name === '演示.pptx'))
+  assert(independentSeries && pdfSeries && pptSeries, 'document series published')
+  const allSeriesIds = [first.id, independentSeries.id, pdfSeries.id, pptSeries.id]
+  await openLibrary()
+  await expectVisibleSeries(allSeriesIds, 'all series before filtering')
+
+  await evaluate(`document.querySelector('[data-series-id="${first.id}"]').closest('li').querySelector('button[aria-label="收藏成果"]').click()`)
+  await waitFor(async () => (await library()).find((item) => item.id === first.id)?.favorite, 'favorite persisted')
+  await selectSegment('已收藏')
+  await expectVisibleSeries([first.id], 'favorite filter')
+  await selectSegment('已定稿')
+  await expectVisibleSeries([first.id], 'final filter')
+  await selectSegment('全部成果')
+  await expectVisibleSeries(allSeriesIds, 'reset series filter')
+  await setArtifactSearch('董事会汇报')
+  await expectVisibleSeries([first.id], 'name search')
+  await setArtifactSearch('')
+  await expectVisibleSeries(allSeriesIds, 'clear name search')
+  await selectFilter('文件类型', '文档')
+  await expectVisibleSeries([pdfSeries.id, pptSeries.id], 'document kind filter')
+  await selectFilter('文件类型', '全部类型')
+  await expectVisibleSeries(allSeriesIds, 'reset kind filter')
+  await selectFilter('最近更新时间', '最近 7 天')
+  await expectVisibleSeries(allSeriesIds, 'recent filter')
+  await selectFilter('最近更新时间', '全部时间')
+  await expectVisibleSeries(allSeriesIds, 'reset recent filter')
+  const sourceTitle = withDocuments[0].versions[0].source.conversationTitle
+  const matchingSourceIds = [...new Map(withDocuments.flatMap((item) => item.versions.map((version) => [version.source.conversationId, version.source.conversationTitle]))).entries()]
+    .filter(([, title]) => title === sourceTitle).map(([id]) => id)
+  const expectedSourceIds = withDocuments.filter((item) => item.versions.some((version) => version.source.conversationId === matchingSourceIds.at(-1))).map((item) => item.id)
+  await selectFilter('来源会话', sourceTitle)
+  await expectVisibleSeries(expectedSourceIds, 'source filter')
+  await selectFilter('来源会话', '全部来源')
+  await expectVisibleSeries(allSeriesIds, 'reset source filter')
+
+  await evaluate(`document.querySelector('[data-series-id="${pdfSeries.id}"]').click()`)
+  await selectVersion(pdfSeries.versions[0].id)
+  await clickArtifactButton('准备拖出')
+  await waitFor(() => evaluate(`[...document.querySelectorAll('.artifact-version-secondary-actions button')].some((button) => button.textContent.trim() === '拖出成果' && button.draggable)`), 'drag preparation')
+  await selectFilter('合并到成果', pptSeries.name)
+  await clickArtifactButton('合并系列')
+  await waitFor(() => evaluate('Boolean(document.querySelector(".ant-modal-confirm"))'), 'merge confirmation')
+  await evaluate('document.querySelector(".ant-modal-confirm .ant-btn-primary").click()')
+  await waitFor(async () => !(await library()).some((item) => item.id === pdfSeries.id)
+    && (await library()).find((item) => item.id === pptSeries.id)?.versions.length === 2, 'series merged')
+  const merged = (await library()).find((item) => item.id === pptSeries.id)
+  const pdfVersion = merged.versions.find((version) => version.name === '报告.pdf')
+  const pptVersion = merged.versions.find((version) => version.name === '演示.pptx')
+  await waitFor(() => evaluate(`Boolean(document.querySelector('[data-version-id="${pdfVersion.id}"]'))`), 'merged versions rendered')
+  await selectVersion(pdfVersion.id)
+  await selectFilter('对比版本', pptVersion.name)
+  await clickArtifactButton('比较版本')
+  await waitFor(() => evaluate('document.querySelectorAll(".artifact-version-comparison .document-file-viewer").length === 2'), 'side-by-side document viewers')
+  await waitFor(async () => {
+    const text = await evaluate(deepText('.artifact-version-comparison'))
+    return text.includes('Attachment Preview PDF') && text.includes('Attachment Preview PPT')
+  }, 'PDF and PPTX side-by-side content', 120_000)
+  await capture('documents-compare-1440.png', 1440, 900)
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 })
+  await waitFor(() => evaluate('[...document.querySelectorAll(".artifact-version-comparison")].every((element) => element.getClientRects().length === 0)'), 'comparison closed')
+  await selectVersion(pdfVersion.id)
+  await clickArtifactButton('从此版本拆分')
+  await waitFor(() => evaluate('Boolean(document.querySelector(".ant-modal-confirm"))'), 'split confirmation')
+  await evaluate('document.querySelector(".ant-modal-confirm .ant-btn-primary").click()')
+  await waitFor(async () => {
+    const items = await library()
+    return items.find((item) => item.id === pptSeries.id)?.versions.length === 1
+      && items.some((item) => item.id !== pptSeries.id && item.versions.length === 1 && item.versions[0].id === pdfVersion.id)
+  }, 'series split')
   console.log('PASS:', evidence)
 } finally {
   await stop()
