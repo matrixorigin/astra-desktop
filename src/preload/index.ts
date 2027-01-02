@@ -97,6 +97,7 @@ const api: DesktopApi = {
   openNotification: (id) => ipcRenderer.invoke('astra:openNotification', id),
   markAllNotificationsRead: () => ipcRenderer.invoke('astra:markAllNotificationsRead'),
   openTaskInboxItem: (revision, id) => ipcRenderer.invoke('astra:openTaskInboxItem', revision, id),
+  updateTaskInboxDisposition: (revision, id, action) => ipcRenderer.invoke('astra:updateTaskInboxDisposition', revision, id, action),
   updateConversationMetadata: (ids, patch) => ipcRenderer.invoke('astra:updateConversationMetadata', ids, patch),
   deleteConversations: (ids) => ipcRenderer.invoke('astra:deleteConversations', ids),
   deleteConversation: (id) => ipcRenderer.invoke('astra:deleteConversation', id),

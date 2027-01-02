@@ -231,6 +231,26 @@ describe('DesktopStore conversation metadata', () => {
     expect((await reloaded.load()).settings.notificationDoNotDisturb).toBe(true)
   })
 
+  it('persists account-scoped task dispositions across restarts', async () => {
+    const store = new DesktopStore()
+    const data = await store.load()
+    data.taskInboxDispositions = [{
+      id: 'result:conversation:message', owner: 'account-a', remindAt: '2026-12-23T09:00:00.000Z',
+    }]
+    await store.save()
+
+    const reloaded = await new DesktopStore().load()
+    expect(reloaded.taskInboxDispositions).toEqual(data.taskInboxDispositions)
+    reloaded.taskInboxDispositions[0].handledAt = '2026-12-22T10:00:00.000Z'
+    reloaded.taskInboxDispositions[0].remindAt = undefined
+    const secondStore = new DesktopStore()
+    const secondData = await secondStore.load()
+    secondData.taskInboxDispositions[0].handledAt = '2026-12-22T10:00:00.000Z'
+    secondData.taskInboxDispositions[0].remindAt = undefined
+    await secondStore.save()
+    expect((await new DesktopStore().load()).taskInboxDispositions[0].handledAt).toBe('2026-12-22T10:00:00.000Z')
+  })
+
   it('starts fresh installs outside Documents and shows the file access guide', async () => {
     await mkdir(path.join(state.home, 'Documents', 'ChatGPT', 'Sample Project'), { recursive: true })
     const store = new DesktopStore()

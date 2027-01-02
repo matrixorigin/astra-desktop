@@ -90,11 +90,11 @@ import { collaborationContinuationPrompt, collaborationInstructionPrompt, collab
 import { COLLABORATION_RESTART_INTERRUPT_REASON, collaborationRecoveryState, interruptRecoveredConversationRuntime, planCollaborationRecovery } from './collaboration-recovery'
 import { buildInfo } from './build-info'
 import { DesktopNotificationCenter } from './notification-center'
-import { buildTaskInbox, markTaskInboxResultsRead, resolveTaskInboxResult } from './task-inbox'
+import { buildTaskInbox, dueTaskInboxReminders, markTaskInboxResultsRead, resolveTaskInboxResult, trackTaskInboxResult } from './task-inbox'
 import { captureWorkspaceTree, createWorkspaceChangeSet, disposeWorkspaceTree, listWorkspaceReviewFiles, readWorkspaceChangeSetPatch, readWorkspaceReviewChunk, type WorkspaceTreeSnapshot } from './change-set'
 import { appendConversationCheckpoint, checkpointContinuationPrompt, checkpointHistory, readTaskCheckpointMessage, removeTaskCheckpointData, repairTaskCheckpointAnchors, saveTaskCheckpointMessage } from './task-checkpoints'
 import { isUnresolvedWorkStart, launchAstraWorkContinue, launchAstraWorkStart, markWorkInterrupted, sanitizeWorkDiagnostic, showAstraWork, type WorkProcessOutcome } from './work'
-import { applyDelegatedWorkspacePermission, autoRespondToApproval, bindConversationThread, markQuietTurns, respondToApproval, resolveTurnExecutionContext, scheduledTaskExecution, TurnNotifications, type TurnExecutionContext } from './turn-execution'
+import { applyDelegatedWorkspacePermission, autoRespondToApproval, bindConversationThread, markQuietTurns, respondToApproval, respondToApprovalSingleFlight, resolveTurnExecutionContext, scheduledTaskExecution, TurnNotifications, type TurnExecutionContext } from './turn-execution'
 import { ScheduledTaskService } from './scheduled-task-service'
 import { findScheduledConversation } from './scheduled-conversation'
 import { VoiceInputService, openVoicePrivacySettings } from './speech-recognition'
@@ -135,6 +135,7 @@ import type {
   ScheduledTaskRun,
   ScheduledTaskRunStatus,
   TaskCheckpoint,
+  TaskInboxItem,
   WorkContinueInput,
   WorkRecord,
   WorkStartInput,
@@ -258,6 +259,7 @@ const releasingCollaborationWorktrees = new Set<string>()
 const automationProcesses = new Map<string, AstraProcess>()
 const localUiRuns = new Map<string, AbortController>()
 const approvals = new Map<string, { approval: Approval; process: AstraProcess }>()
+const approvalResponses = new Map<string, Promise<void>>()
 const subagentPollers = new Map<string, NodeJS.Timeout>()
 const subagentSyncs = new Map<string, Promise<void>>()
 const SUBAGENT_POLL_MS = 1_200
@@ -497,7 +499,8 @@ async function snapshot(publish = false): Promise<DesktopSnapshot & { revision: 
     quietConversationIds: [...activeTurns.values()].filter((turn) => turn.quiet && visibleIds.has(turn.conversationId))
       .map((turn) => turn.conversationId),
     approvals: visibleApprovals,
-    taskInbox: buildTaskInbox(conversations, data.workspaces, visibleApprovals),
+    taskInbox: buildTaskInbox(conversations, data.workspaces, visibleApprovals,
+      data.taskInboxDispositions.filter((item) => item.owner === moiOwner(auth.session))),
     notifications: notificationCenter.snapshot(),
     automation: currentAutomationState(),
     codexImport: data.codexImport || null,
@@ -720,7 +723,7 @@ async function requireRuntimeAuth(expectedRevision = authRevision): Promise<Auth
 }
 
 function authTasksRunning(): boolean {
-  return Boolean(runningTaskCount() || turnSettlements.size || repairingCheckpoints.size || pausingForQuit || conversationCreations.size
+  return Boolean(runningTaskCount() || turnSettlements.size || approvalResponses.size || repairingCheckpoints.size || pausingForQuit || conversationCreations.size
     || pendingSubagentActions.size || queuedTurnDrains.size || pendingCollaborationDispatches.size || workProcesses.size || workOperations.size
     || conversationTitleGenerations.size || pendingNativeThreads || store.getCurrent().scheduledRuns.some((run) => !TERMINAL_SCHEDULED_STATUSES.has(run.status)))
 }
@@ -1243,6 +1246,8 @@ function recordTaskInboxResult(conversation: Conversation, message: ChatMessage 
   conversation.taskInboxResult = { status, messageId: message?.id, createdAt: new Date().toISOString() }
   const focused = window?.isFocused() && window.isVisible() && !window.isMinimized()
   if (status !== 'interrupted' && (displayedConversationId !== conversation.id || !focused)) conversation.unread = true
+  if (store.getCurrent().settings.activeConversationId !== conversation.id) conversation.unread = true
+  trackTaskInboxResult(store.getCurrent().taskInboxDispositions, conversation, moiOwner(auth.session))
 }
 
 function notifyTurnResult(
@@ -1754,7 +1759,6 @@ async function handleNotification(conversationId: string, current: AstraProcess,
       recordTaskInboxResult(conversation, outcomeMessage, outcome)
       notifyTurnResult(conversation, outcomeMessage, outcome, active.collaborationTaskId)
       await settleScheduledConversation(conversation, outcome, message || outcomeMessage, collaborationError)
-      if (store.getCurrent().settings.activeConversationId !== conversationId) conversation.unread = true
       if (store.getCurrent().subagents.some((item) => item.parentId === conversationId)) {
         await syncConversationSubagents(conversationId).catch(() => failRunningSubagents(conversationId, '无法读取子智能体最终状态。'))
         if (hasRunningSubagents(conversationId)) {
@@ -4387,15 +4391,64 @@ async function activateMainWindow(): Promise<void> {
   window.focus()
 }
 
+function dismissTaskInboxNotification(item: Pick<TaskInboxItem, 'approvalId' | 'conversationId' | 'messageId' | 'kind'>): void {
+  if (item.approvalId) {
+    notificationCenter.dismiss(`approval:${item.approvalId}`)
+    return
+  }
+  notificationCenter.dismiss(`turn:${item.conversationId}:${item.messageId || item.kind}:${item.kind}`)
+  notificationCenter.markConversationRead(item.conversationId, 'completed')
+  notificationCenter.markConversationRead(item.conversationId, 'failed')
+}
+
 async function markAllNotificationsRead(): Promise<void> {
   await conversationPersistence.hydrate()
   const data = store.getCurrent()
   const visible = data.conversations.filter(visibleConversation)
-  const currentApprovals = [...approvals.values()].map(({ approval }) => approval)
-  if (markTaskInboxResultsRead(visible, data.workspaces, currentApprovals)) await store.save()
+  if (markTaskInboxResultsRead(visible, data.taskInboxDispositions, moiOwner(auth.session))) await store.save()
   notificationCenter.clear()
   await snapshot(true)
 }
+
+let deliveringTaskInboxReminders = false
+async function deliverTaskInboxReminders(): Promise<void> {
+  if (deliveringTaskInboxReminders || authChange) return
+  deliveringTaskInboxReminders = true
+  try {
+    await store.load()
+    await conversationPersistence.hydrate()
+    const data = store.getCurrent()
+    const owner = moiOwner(auth.session)
+    const dispositions = data.taskInboxDispositions.filter((item) => item.owner === owner)
+    const due = dueTaskInboxReminders(data.conversations.filter(visibleConversation), data.workspaces, dispositions)
+    if (!due.length) return
+    const remindedAt = new Date().toISOString()
+    for (const item of due) {
+      const disposition = dispositions.find((entry) => entry.id === item.id)
+      if (disposition) disposition.remindedAt = remindedAt
+    }
+    await store.save()
+    for (const item of due) {
+      const disposition = dispositions.find((entry) => entry.id === item.id)!
+      notificationCenter.notify({
+        id: `task-reminder:${item.id}:${disposition.remindAt}`,
+        kind: item.kind === 'failed' ? 'failed' : 'completed',
+        title: item.title,
+        body: item.kind === 'failed' ? ui('稍后提醒：失败事项仍待处理。') : ui('稍后提醒：成果仍待验收。'),
+        conversationId: item.conversationId,
+        messageId: item.messageId,
+      }, data.settings)
+    }
+    await broadcast()
+  } finally {
+    deliveringTaskInboxReminders = false
+  }
+}
+
+const taskInboxReminderTimer = setInterval(() => {
+  void deliverTaskInboxReminders().catch(console.error)
+}, 5_000)
+taskInboxReminderTimer.unref()
 
 async function markDisplayedTaskRead(): Promise<void> {
   if (!displayedConversationId || !window?.isFocused() || !window.isVisible() || window.isMinimized()) return
@@ -4404,6 +4457,7 @@ async function markDisplayedTaskRead(): Promise<void> {
   notificationCenter.markConversationRead(conversation.id, 'completed')
   const result = resolveTaskInboxResult(conversation)
   if (!conversation.unread || !result || result.status === 'interrupted') return
+  trackTaskInboxResult(store.getCurrent().taskInboxDispositions, conversation, moiOwner(auth.session))
   conversation.unread = false
   await store.save()
   await broadcast()
@@ -4417,6 +4471,7 @@ async function revealNotification(target: NotificationTarget): Promise<void> {
   if (conversation) {
     data.settings.activeWorkspaceId = conversation.workspaceId
     data.settings.activeConversationId = conversation.id
+    trackTaskInboxResult(data.taskInboxDispositions, conversation, moiOwner(auth.session))
     conversation.unread = false
     await store.save()
   }
@@ -5186,6 +5241,7 @@ function desktopCommands(): DesktopCommands {
       if (!conversation) throw new Error('Conversation not found.')
       data.settings.activeWorkspaceId = conversation.workspaceId
       data.settings.activeConversationId = id
+      trackTaskInboxResult(data.taskInboxDispositions, conversation, moiOwner(auth.session))
       conversation.unread = false
       notificationCenter.markConversationRead(id)
       await store.save()
@@ -5198,13 +5254,49 @@ function desktopCommands(): DesktopCommands {
       if (revision !== authRevision || authChange) throw new Error('MOI 会话已变更。请在当前账号下重新操作。')
       const data = store.getCurrent()
       const visible = data.conversations.filter(visibleConversation)
-      const item = buildTaskInbox(visible, data.workspaces, [...approvals.values()].map(({ approval }) => approval))
+      const item = buildTaskInbox(visible, data.workspaces, [...approvals.values()].map(({ approval }) => approval),
+        data.taskInboxDispositions.filter((entry) => entry.owner === moiOwner(auth.session)))
         .find((entry) => entry.id === id)
       if (!item) return
       await revealNotification(item)
-      notificationCenter.dismiss(item.approvalId
-        ? `approval:${item.approvalId}`
-        : `turn:${item.conversationId}:${item.messageId || item.kind}:${item.kind}`)
+      dismissTaskInboxNotification(item)
+    },
+    updateTaskInboxDisposition: async (revision, id, action) => {
+      await conversationPersistence.hydrate()
+      if (revision !== authRevision || authChange) throw new Error('MOI 会话已变更。请在当前账号下重新操作。')
+      const data = store.getCurrent()
+      const owner = moiOwner(auth.session)
+      const visible = data.conversations.filter(visibleConversation)
+      const item = buildTaskInbox(visible, data.workspaces, [...approvals.values()].map(({ approval }) => approval),
+        data.taskInboxDispositions.filter((entry) => entry.owner === owner)).find((entry) => entry.id === id)
+      if (!item) throw new Error('这条待办已不可用，请刷新后重试。')
+      if (item.kind === 'approval') throw new Error('审批必须在确认服务端结果后关闭，不能仅修改本地待办状态。')
+      const conversation = visible.find((entry) => entry.id === item.conversationId)
+      if (!conversation) throw new Error('原会话已不可用。')
+      let disposition = data.taskInboxDispositions.find((entry) => entry.id === id && entry.owner === owner)
+      if (!disposition) {
+        disposition = { id, owner }
+        data.taskInboxDispositions.push(disposition)
+      }
+      const now = new Date().toISOString()
+      if (action.action === 'handle') {
+        disposition.handledAt = now
+        disposition.remindAt = undefined
+        disposition.remindedAt = undefined
+      } else if (action.action === 'remind') {
+        const remindAt = new Date(action.remindAt)
+        if (!Number.isFinite(remindAt.getTime()) || remindAt.getTime() <= Date.now()) {
+          throw new Error('请选择晚于当前时间的提醒时间。')
+        }
+        disposition.remindAt = remindAt.toISOString()
+        disposition.remindedAt = undefined
+      } else {
+        throw new Error('待办操作无效。')
+      }
+      conversation.unread = false
+      dismissTaskInboxNotification(item)
+      await store.save()
+      await broadcast()
     },
     updateConversationMetadata,
     deleteConversations,
@@ -5228,7 +5320,7 @@ function desktopCommands(): DesktopCommands {
       if (!conversationId) return
       await interruptConversation(conversationId)
     },
-    respondApproval: async (id, decision) => {
+    respondApproval: (id, decision) => respondToApprovalSingleFlight(approvalResponses, id, async () => {
       await requireRuntimeAuth()
       const entry = approvals.get(id)
       if (!entry || !store.getCurrent().conversations.some((item) => item.id === entry.approval.conversationId && visibleConversation(item))) {
@@ -5245,7 +5337,7 @@ function desktopCommands(): DesktopCommands {
       notificationCenter.dismiss(`approval:${id}`)
       void broadcast()
       if (result === 'closed') throw new Error('This approval has already closed. Your response was not applied.')
-    },
+    }),
     getAutomationState: async () => currentAutomationState(),
     takeoverAutomation: async () => requireDesktopDriver().takeover(),
     resumeAutomation: async () => requireDesktopDriver().resume(),

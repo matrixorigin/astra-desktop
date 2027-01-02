@@ -4074,6 +4074,20 @@ function WorkspaceApp({ resolvedMode, onAppearanceChange, onUiLanguageChange }: 
               setTaskInboxOpen(false)
             })
           }}
+          onRespondApproval={(id, decision) => window.astraDesktop.respondApproval(id, decision)}
+          onDisposition={(id, action) => window.astraDesktop.updateTaskInboxDisposition(snapshot.authRevision, id, action)}
+          onPreview={(item, artifact) => {
+            if (!item.messageId) return
+            setSearchArtifact({ revision: snapshot.authRevision, item: {
+              attachmentId: artifact.id,
+              messageId: item.messageId,
+              conversationId: item.conversationId,
+              name: artifact.name,
+              conversationTitle: item.title,
+              workspaceName: item.workspaceName,
+              createdAt: item.createdAt,
+            } })
+          }}
         />
       )}
       {searchArtifact?.revision === snapshot.authRevision && (

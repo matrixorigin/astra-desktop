@@ -1122,6 +1122,18 @@ export type TaskInboxResult = {
   createdAt: string
 }
 
+export interface TaskInboxDisposition {
+  id: string
+  owner?: string
+  handledAt?: string
+  remindAt?: string
+  remindedAt?: string
+}
+
+export type TaskInboxDispositionAction =
+  | { action: 'handle' }
+  | { action: 'remind'; remindAt: string }
+
 export interface TaskInboxItem extends NotificationTarget {
   id: string
   kind: 'approval' | 'failed' | 'completed'
@@ -1129,6 +1141,9 @@ export interface TaskInboxItem extends NotificationTarget {
   workspaceName: string
   createdAt: string
   detail?: string
+  approval?: Approval
+  resultText?: string
+  artifacts?: Array<Pick<FileAttachment, 'id' | 'name'>>
 }
 
 export interface DesktopNotificationItem extends NotificationTarget {
@@ -1345,6 +1360,7 @@ export type DesktopApi = {
   openNotification(id: string): Promise<void>
   markAllNotificationsRead(): Promise<void>
   openTaskInboxItem(revision: number, id: string): Promise<void>
+  updateTaskInboxDisposition(revision: number, id: string, action: TaskInboxDispositionAction): Promise<void>
   updateConversationMetadata(ids: string[], patch: ConversationMetadataPatch): Promise<void>
   deleteConversations(ids: string[]): Promise<void>
   deleteConversation(id: string): Promise<void>
